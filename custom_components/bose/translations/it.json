@@ -12,7 +12,8 @@
       "wrong_account": "L'account che hai inserito non corrisponde all'account utilizzato durante la configurazione di questo dispositivo. Utilizza lo stesso account."
     },
     "error": {
-      "auth_failed": "Autenticazione con il tuo account BOSE non riuscita. Controlla l’indirizzo email e la password."
+      "auth_failed": "Autenticazione con il tuo account BOSE non riuscita. Controlla l’indirizzo email e la password.",
+      "login_failed": "Accesso all'account Bose non riuscito: {reason}"
     },
     "step": {
       "user": {
@@ -112,11 +113,12 @@
         "state": {
           "cec_active": "Predefinito (CEC attivo)",
           "cec_inactive": "Spento (CEC inattivo)",
-          "option2": "Opzione 2 (TV più vecchi)",
-          "option3": "Opzione 3 (il telecomando non accende la TV)",
-          "option4": "Opzione 4 (nessun audio dalla TV tramite soundbar)",
-          "option5": "Opzione 5 (la TV non ha audio)",
-          "option6": "Opzione 6 (la soundbar rimane accesa)"
+          "option2": "Opzione 2 (risolve la maggior parte dei problemi con dispositivi più vecchi)",
+          "option3": "Opzione 3 (il telecomando della TV non accende la soundbar)",
+          "option4": "Opzione 4 (la TV riproduce l'audio dai propri altoparlanti)",
+          "option5": "Opzione 5 (nessun audio dopo aver ricollegato la porta HDMI della TV)",
+          "option6": "Opzione 6 (la TV si riaccende dopo lo spegnimento)",
+          "option7": "Opzione 7 (soundbar e TV non si accendono/spengono insieme)"
         }
       },
       "dual_mono": {
@@ -190,6 +192,12 @@
       },
       "av_sync": {
         "name": "Sync AV"
+      },
+      "midrange": {
+        "name": "Medi"
+      },
+      "system_surround_level": {
+        "name": "Surround"
       }
     }
   },
@@ -232,6 +240,26 @@
     }
   },
   "services": {
+    "connect_bluetooth_device": {
+      "description": "Connetti un dispositivo Bluetooth associato tramite indirizzo MAC. Diventa poi la sorgente dello speaker.",
+      "name": "Connetti dispositivo Bluetooth",
+      "fields": {
+        "mac_address": {
+          "description": "L’indirizzo MAC del dispositivo Bluetooth da connettere.",
+          "name": "Indirizzo MAC"
+        }
+      }
+    },
+    "disconnect_bluetooth_device": {
+      "description": "Disconnetti un dispositivo Bluetooth tramite indirizzo MAC.",
+      "name": "Disconnetti dispositivo Bluetooth",
+      "fields": {
+        "mac_address": {
+          "description": "L’indirizzo MAC del dispositivo Bluetooth da disconnettere.",
+          "name": "Indirizzo MAC"
+        }
+      }
+    },
     "remove_bluetooth_device": {
       "description": "Rimuovi un dispositivo Bluetooth associato tramite indirizzo MAC.",
       "fields": {
@@ -259,6 +287,10 @@
         }
       },
       "name": "Invia richiesta personalizzata"
+    },
+    "set_bluetooth_pairable": {
+      "description": "Metti lo speaker in modalità di associazione Bluetooth, così un nuovo dispositivo può associarsi.",
+      "name": "Attiva associazione Bluetooth"
     }
   }
 }

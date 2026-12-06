@@ -28,9 +28,7 @@ async def async_setup_entry(
     if speaker.has_capability("/system/battery"):
         async_add_entities(
             [
-                BoseBatteryChargingSensor(
-                    speaker, None, config_entry, hass, coordinator
-                ),
+                BoseBatteryChargingSensor(speaker, None, config_entry, hass, coordinator),
             ],
         )
 

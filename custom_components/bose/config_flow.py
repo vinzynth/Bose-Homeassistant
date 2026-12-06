@@ -1,20 +1,52 @@
 """Config flow for Bose integration."""
 
+import asyncio
+import time
 from typing import Any
 
 from pybose.BoseAuth import BoseAuth
 from pybose.BoseDiscovery import BoseDiscovery
 from pybose.BoseSpeaker import BoseSpeaker
 import voluptuous as vol
+from zeroconf import ServiceBrowser
 
 from homeassistant import config_entries
 import homeassistant.components.zeroconf
 from homeassistant.config_entries import ConfigFlowResult, OptionsFlow
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers import selector, translation as translation_helper
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
-from .const import _LOGGER, CONF_CHROMECAST_AUTO_ENABLE, DOMAIN
+from .const import (
+    _LOGGER,
+    CONF_CHROMECAST_AUTO_ENABLE,
+    DOMAIN,
+    REQUEST_TIMEOUT,
+    SIGNAL_OPTIONS_UPDATED,
+)
+
+# pybose waits for the speaker forever. Without a limit a speaker that never answers keeps the flow hanging, which the frontend reports as "Unknown error occurred" without a single line in the log.
+CONNECT_TIMEOUT = 15
+
+BOSE_SERVICE_TYPE = "_bose-passport._tcp.local."
+
+
+async def async_fetch_speaker_info(auth: BoseAuth, ip: str) -> tuple[str, dict]:
+    """Connect to a speaker just long enough to read its identity."""
+    speaker = BoseSpeaker(bose_auth=auth, host=ip, request_timeout=REQUEST_TIMEOUT)
+    try:
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            await speaker.connect()
+            system_info = await speaker.get_system_info()
+            return speaker.get_device_id(), system_info
+    finally:
+        try:
+            async with asyncio.timeout(5):
+                await speaker.disconnect()
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Could not close the connection to %s cleanly", ip)
 
 
 async def Discover_Bose_Devices(hass: HomeAssistant):
@@ -22,15 +54,26 @@ async def Discover_Bose_Devices(hass: HomeAssistant):
     zeroconf = await homeassistant.components.zeroconf.async_get_instance(hass)
 
     def _run_discovery():
-        """Run the blocking discovery method."""
+        """Browse for one second, then stop the browser again."""
         discovery = BoseDiscovery(zeroconf=zeroconf)
-        devices = discovery.discover_devices(timeout=1)
+        # pybose's discover_devices() never cancels its ServiceBrowser and closes
+        # the Zeroconf instead, which Home Assistant's shared instance ignores, so
+        # every call leaked a browser thread (issue #123).
+        browser = ServiceBrowser(
+            zeroconf,
+            BOSE_SERVICE_TYPE,
+            handlers=[discovery._on_service_state_change],  # noqa: SLF001
+        )
+        try:
+            time.sleep(1)
+        finally:
+            browser.cancel()
         return [
             {
                 "ip": device["IP"],
                 "guid": device["GUID"],
             }
-            for device in devices
+            for device in discovery.devices
         ]
 
     return await hass.async_add_executor_job(_run_discovery)
@@ -49,6 +92,8 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._auth = None
         self._discovered_device = None
         self._reauth_entry = None
+        # Why the last login failed, shown in the form (issues #126, #131).
+        self._login_failure_reason: str | None = None
 
     @staticmethod
     @callback
@@ -78,11 +123,13 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ip = user_input["device"]
                 try:
                     return await self._get_device_info(self.mail, self.password, ip)
+                except AbortFlow:
+                    raise
                 except Exception as e:  # noqa: BLE001
                     _LOGGER.exception("Unexpected error", exc_info=e)
                     errors["base"] = "auth_failed"
             else:
-                errors["base"] = "auth_failed"
+                errors["base"] = self._login_error()
 
         # Perform discovery to populate the dropdown
         if not self.discovered_ips:
@@ -116,7 +163,10 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
         return self.async_show_form(
-            step_id="user", data_schema=data_schema, errors=errors
+            step_id="user",
+            data_schema=data_schema,
+            errors=errors,
+            description_placeholders={"reason": self._login_failure_reason or ""},
         )
 
     async def async_step_manual_ip(self, user_input=None) -> ConfigFlowResult:
@@ -128,6 +178,8 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             try:
                 return await self._get_device_info(self.mail, self.password, ip)
+            except AbortFlow:
+                raise
             except Exception as e:  # noqa: BLE001
                 _LOGGER.exception("Unexpected error", exc_info=e)
                 errors["base"] = "auth_failed"
@@ -157,6 +209,13 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={"note": manual_note},
         )
 
+    def _entry_for_guid(self, guid: str):
+        """Return the entry set up for a speaker, including entries from before 1.2.3 that carry no unique id yet."""
+        for entry in self._async_current_entries(include_ignore=False):
+            if entry.data.get("guid") == guid:
+                return entry
+        return None
+
     async def _discover_devices(self):
         """Discover devices using BoseDiscovery in an executor."""
         devices = await Discover_Bose_Devices(self.hass)
@@ -164,12 +223,14 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def _login(self, email, password):
         """Authenticate and retrieve the control token."""
+        self._login_failure_reason = None
         try:
             _LOGGER.debug("Starting login process for %s", email)
             self._auth = BoseAuth()
             result = self._auth.getControlToken(email, password, forceNew=True)
-        except Exception:
+        except Exception as err:
             _LOGGER.exception("Failed to get control token for %s", email)
+            self._login_failure_reason = str(err).replace(email, "<email>") or None
             return None
         else:
             _LOGGER.info("Login successful for %s", email)
@@ -178,22 +239,35 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
             return result
 
+    def _login_error(self) -> str:
+        """Return the form error for a failed login."""
+        return "login_failed" if self._login_failure_reason else "auth_failed"
+
     async def _get_device_info(self, mail, password, ip):
         """Get the device info."""
+        if self._auth is None:
+            return self.async_abort(reason="auth_failed")
+
         try:
-            speaker = BoseSpeaker(bose_auth=self._auth, host=ip)  # pyright: ignore[reportArgumentType]
-            await speaker.connect()
-            system_info = await speaker.get_system_info()
-            if not system_info:
-                return self.async_abort(reason="info_failed")
+            guid, system_info = await async_fetch_speaker_info(self._auth, ip)
+        except TimeoutError:
+            _LOGGER.error(
+                "The speaker at %s did not answer within %s seconds",
+                ip,
+                CONNECT_TIMEOUT,
+            )
+            return self.async_abort(reason="connect_failed")
         except Exception as e:  # noqa: BLE001
             _LOGGER.exception("Failed to get system info", exc_info=e)
             return self.async_abort(reason="connect_failed")
 
-        guid = speaker.get_device_id()
+        if not system_info:
+            return self.async_abort(reason="info_failed")
 
         await self.async_set_unique_id(guid)
         self._abort_if_unique_id_configured()
+        if self._entry_for_guid(guid) is not None:
+            return self.async_abort(reason="already_configured")
 
         if self._auth is None:
             return self.async_abort(reason="auth_failed")
@@ -257,6 +331,8 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         await self.async_set_unique_id(guid)
         self._abort_if_unique_id_configured(updates={"ip": discovery_info.host})
+        if self._entry_for_guid(guid) is not None:
+            return self.async_abort(reason="already_configured")
 
         self._discovered_device = {
             "ip": discovery_info.host,
@@ -285,11 +361,13 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     return await self._get_device_info(
                         self.mail, self.password, self._discovered_device["ip"]
                     )
+                except AbortFlow:
+                    raise
                 except Exception as e:  # noqa: BLE001
                     _LOGGER.exception("Unexpected error", exc_info=e)
                     errors["base"] = "auth_failed"
             else:
-                errors["base"] = "auth_failed"
+                errors["base"] = self._login_error()
 
         data_schema = vol.Schema(
             {
@@ -305,6 +383,7 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={
                 "name": self._discovered_device["name"],
                 "ip": self._discovered_device["ip"],
+                "reason": self._login_failure_reason or "",
             },
         )
 
@@ -422,7 +501,7 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     login_response is not None,
                     self._auth is not None,
                 )
-                errors["base"] = "auth_failed"
+                errors["base"] = self._login_error()
 
         data_schema = vol.Schema(
             {
@@ -437,6 +516,7 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
             description_placeholders={
                 "device_name": self._reauth_entry.data.get("name", "Bose Device"),
+                "reason": self._login_failure_reason or "",
             },
         )
 
@@ -449,6 +529,15 @@ class BoseOptionsFlowHandler(OptionsFlow):
         """Initialize options flow."""
         self._original_sources: list[str] = []
         self._selected_source: str | None = None
+
+    def _async_save_options(self, options: dict[str, Any]) -> None:
+        """Store the options and tell the media player about them."""
+        if self.hass.config_entries.async_update_entry(
+            self.config_entry, options=options
+        ):
+            async_dispatcher_send(
+                self.hass, SIGNAL_OPTIONS_UPDATED.format(self.config_entry.entry_id)
+            )
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -543,9 +632,7 @@ class BoseOptionsFlowHandler(OptionsFlow):
             elif source_key in current_options:
                 del current_options[source_key]
 
-            self.hass.config_entries.async_update_entry(
-                self.config_entry, options=current_options
-            )
+            self._async_save_options(current_options)
             return await self.async_step_init()
 
         current_options = self.config_entry.options
@@ -596,9 +683,7 @@ class BoseOptionsFlowHandler(OptionsFlow):
             current_options[CONF_CHROMECAST_AUTO_ENABLE] = user_input.get(
                 CONF_CHROMECAST_AUTO_ENABLE, True
             )
-            self.hass.config_entries.async_update_entry(
-                self.config_entry, options=current_options
-            )
+            self._async_save_options(current_options)
             return await self.async_step_init()
 
         current_options = self.config_entry.options

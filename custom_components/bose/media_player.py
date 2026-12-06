@@ -1,6 +1,7 @@
 """Support for Bose media player."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pybose.BoseResponse import (
@@ -11,7 +12,11 @@ from pybose.BoseResponse import (
     ContentNowPlaying,
     SystemInfo,
 )
-from pybose.BoseSpeaker import BoseRequestException, BoseSpeaker
+from pybose.BoseSpeaker import (
+    BoseFunctionNotSupportedException,
+    BoseRequestException,
+    BoseSpeaker,
+)
 import pychromecast
 from pychromecast import discovery
 from pychromecast.discovery import CastBrowser, SimpleCastListener
@@ -28,13 +33,21 @@ from homeassistant.components.media_player import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 import homeassistant.helpers.entity_registry as er
 from homeassistant.util import dt as dt_util
 
-from .const import _LOGGER, CONF_CHROMECAST_AUTO_ENABLE, DOMAIN
+from .const import (
+    _LOGGER,
+    CONF_CHROMECAST_AUTO_ENABLE,
+    DOMAIN,
+    SIGNAL_OPTIONS_UPDATED,
+)
 from .coordinator import BoseCoordinator
 from .entity import BoseBaseEntity
+
+AUDIO_FORMAT_RESOURCE = "/audio/format"
 
 
 async def async_setup_entry(
@@ -83,6 +96,8 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         self._attr_media_position = None
         self._attr_media_position_updated_at = None
         self._now_playing_result = ContentNowPlaying({})
+        self._audio_codec = None
+
         self._attr_group_members = []
         self._attr_source_list: list[str] = []
         self._active_group_id = None
@@ -102,8 +117,6 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         self._source_renames: dict[str, str] = {}
         self._config_entry = config_entry
 
-        speaker.attach_receiver(self.parse_message)
-
         hass.async_create_task(self.async_update())
 
         if "media_entities" not in hass.data[DOMAIN]:
@@ -114,11 +127,20 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
 
         self._load_linked_media_players()
 
-        config_entry.async_on_unload(
-            config_entry.add_update_listener(self._async_options_updated)
-        )
-
         self._setup_linked_player_listeners()
+
+    async def async_added_to_hass(self) -> None:
+        """Follow option changes made in the options flow."""
+        await super().async_added_to_hass()
+        # Not an update listener: those also fire for every token refresh, and
+        # Home Assistant only allows them for scheduling a reload.
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                SIGNAL_OPTIONS_UPDATED.format(self._config_entry.entry_id),
+                self._async_options_updated,
+            )
+        )
 
     def _load_linked_media_players(self) -> None:
         """Load linked media players and source renames from config entry options."""
@@ -184,13 +206,18 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
                 )
             )
 
-    async def _async_options_updated(
-        self, hass: HomeAssistant, config_entry: ConfigEntry
-    ) -> None:
+    async def _async_options_updated(self) -> None:
         """Handle options update."""
         self._load_linked_media_players()
         self._setup_linked_player_listeners()
-        await self.async_update()
+        try:
+            await self.async_update()
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning(
+                "Failed to refresh %s after a config entry update",
+                self.entity_id,
+                exc_info=True,
+            )
         self.async_write_ha_state()
 
     def _update_from_linked_media_player(self, entity_id: str) -> None:
@@ -247,7 +274,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
                 "Failed to get playback info from linked player %s: %s", entity_id, err
             )
 
-    def parse_message(self, data):
+    def _parse_message(self, data):
         """Parse the message from the speaker."""
 
         resource = data.get("header", {}).get("resource")
@@ -258,8 +285,11 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             self._is_on = body.get("power") == "ON"
             if not self._is_on:
                 self._attr_state = MediaPlayerState.OFF
+                self._audio_codec = None
         elif resource == "/content/nowPlaying":
             self._parse_now_playing(ContentNowPlaying(body))
+        elif resource == AUDIO_FORMAT_RESOURCE:
+            self._parse_audio_format(body)
         elif resource == "/grouping/activeGroups":
             self._parse_grouping(body)
         elif resource == "/bluetooth/sink/list":
@@ -282,7 +312,8 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         active_group = active_groups[0]
 
         guids = [
-            product.get("productId", None) for product in active_group.get("products")
+            product.get("productId", None)
+            for product in (active_group.get("products") or [])
         ]
 
         if len(guids) == 0:
@@ -294,8 +325,11 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             key=lambda guid: guid == active_group.get("groupMasterId"), reverse=True
         )
 
+        media_entities = self.hass.data.get(DOMAIN, {}).get("media_entities", {})
         entity_ids = [
-            self.hass.data[DOMAIN]["media_entities"][guid].entity_id for guid in guids
+            media_entities[guid].entity_id
+            for guid in guids
+            if guid in media_entities and media_entities[guid].entity_id
         ]
 
         self._attr_group_members = entity_ids
@@ -304,6 +338,25 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
     def _parse_audio_volume(self, data: AudioVolume):
         self._attr_volume_level = data.get("value", 0) / 100
         self._attr_is_volume_muted = data.get("muted")
+
+    async def _refresh_audio_format(self) -> None:
+        """Read the format the speaker is decoding, if it reports one at all."""
+        if not self.speaker.has_capability(AUDIO_FORMAT_RESOURCE):
+            return
+        try:
+            self._parse_audio_format(await self.coordinator.get_audio_format())
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Failed to get the audio format: %s", err)
+
+    def _parse_audio_format(self, data: dict) -> None:
+        """Describe the audio format the speaker is currently decoding."""
+        codec = data.get("format") or data.get("type")
+        if not codec:
+            self._audio_codec = None
+            return
+
+        channels = data.get("channels")
+        self._audio_codec = f"{codec} · {channels}" if channels else codec
 
     def _parse_now_playing(self, data: ContentNowPlaying):
         try:
@@ -329,7 +382,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         self._now_playing_result: ContentNowPlaying = data
         self._attr_source = data.get("source", {}).get("sourceDisplayName", None)
 
-        if self._attr_source == "Chromecast Built-in":
+        if self._attr_source and "chromecast" in self._attr_source.lower():
             return
 
         # Handle special case for TV source (needs to be determined before linked player check)
@@ -422,10 +475,18 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         # Update source list with Bluetooth devices
         self._update_bluetooth_source_list()
 
-        # Update current source if a Bluetooth device is active
-        if active_device and active_device in self._bluetooth_devices:
+        if (
+            self._bluetooth_is_playing()
+            and active_device
+            and active_device in self._bluetooth_devices
+        ):
             bluetooth_device = self._bluetooth_devices[active_device]
             self._attr_source = f"Bluetooth: {bluetooth_device['name']}"
+
+    def _bluetooth_is_playing(self) -> bool:
+        """Return whether now playing reports Bluetooth as the active source."""
+        now_playing = self._now_playing_result or {}
+        return now_playing.get("source", {}).get("sourceID") == "BLUETOOTH"
 
     def _parse_bluetooth_source_status(self, data: BluetoothSourceStatus) -> None:
         """Parse Bluetooth source status."""
@@ -459,12 +520,28 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             if bluetooth_source not in self._attr_source_list:
                 self._attr_source_list.append(bluetooth_source)
 
+    async def _async_read_bluetooth(
+        self, resource: str, read: Callable[[], Awaitable[dict[str, Any]]]
+    ) -> dict[str, Any] | None:
+        """Read a Bluetooth resource, or None if the speaker cannot provide it."""
+        if not self.speaker.has_capability(resource):
+            return None
+        try:
+            return await read()
+        except (
+            ConnectionError,
+            TimeoutError,
+            BoseFunctionNotSupportedException,
+        ) as err:
+            _LOGGER.debug("Failed to read %s: %s", resource, err)
+            return None
+
     async def _async_update_active_bluetooth_source(self) -> None:
         """Async helper to fetch active Bluetooth device and update source."""
-        try:
-            status_dict = await self.coordinator.get_bluetooth_sink_status()
-        except (ConnectionError, TimeoutError) as err:
-            _LOGGER.debug("Failed to fetch active Bluetooth device: %s", err)
+        status_dict = await self._async_read_bluetooth(
+            "/bluetooth/sink/status", self.coordinator.get_bluetooth_sink_status
+        )
+        if status_dict is None:
             return
 
         active_device = None
@@ -498,27 +575,29 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         volume_data = AudioVolume(volume_dict)
         self._parse_audio_volume(volume_data)
 
-        # Refresh Bluetooth information
-        try:
-            bluetooth_sink_status_dict = (
-                await self.coordinator.get_bluetooth_sink_status()
-            )
-            bluetooth_sink_status = BluetoothSinkStatus(bluetooth_sink_status_dict)
-            self._parse_bluetooth_sink_status(bluetooth_sink_status)
+        await self._refresh_audio_format()
 
-            bluetooth_sink_list_dict = await self.coordinator.get_bluetooth_sink_list()
-            bluetooth_sink_list = BluetoothSinkList(bluetooth_sink_list_dict)
-            self._parse_bluetooth_sink_list(bluetooth_sink_list)
-
-            bluetooth_source_status_dict = (
-                await self.coordinator.get_bluetooth_source_status()
+        # Refresh Bluetooth information. Speakers support these independently,
+        # and one that is missing must not skip the others or the sources (#129).
+        if (
+            data := await self._async_read_bluetooth(
+                "/bluetooth/sink/status", self.coordinator.get_bluetooth_sink_status
             )
-            bluetooth_source_status = BluetoothSourceStatus(
-                bluetooth_source_status_dict
+        ) is not None:
+            self._parse_bluetooth_sink_status(BluetoothSinkStatus(data))
+        if (
+            data := await self._async_read_bluetooth(
+                "/bluetooth/sink/list", self.coordinator.get_bluetooth_sink_list
             )
-            self._parse_bluetooth_source_status(bluetooth_source_status)
-        except (ConnectionError, TimeoutError) as err:
-            _LOGGER.debug("Failed to get Bluetooth information: %s", err)
+        ) is not None:
+            self._parse_bluetooth_sink_list(BluetoothSinkList(data))
+        if (
+            data := await self._async_read_bluetooth(
+                "/bluetooth/source/status",
+                self.coordinator.get_bluetooth_source_status,
+            )
+        ) is not None:
+            self._parse_bluetooth_source_status(BluetoothSourceStatus(data))
 
         # Refresh available sources (build human readable list)
         sources = await self.coordinator.get_sources()
@@ -637,6 +716,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             source_data.get("source", ""), source_data.get("sourceAccount", "")
         )
         self._parse_now_playing(ContentNowPlaying(result))
+        self.async_write_ha_state()
 
     async def async_turn_on(self) -> None:
         """Turn on the speaker."""
@@ -802,6 +882,18 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
                 },
             ) from err
 
+    async def async_will_remove_from_hass(self) -> None:
+        """Close the Chromecast connection, which nothing else closes (#125)."""
+        await super().async_will_remove_from_hass()
+        device = self._chromecast_device
+        self._chromecast_device = None
+        self._media_controller = None
+        if device is not None:
+            try:
+                await self.hass.async_add_executor_job(device.disconnect, 5)
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("Could not close the Chromecast connection cleanly")
+
     async def _async_setup_chromecast(self, secondTry=False) -> None:
         """Set up Chromecast device for media playback."""
         if self._speaker_ip is None:
@@ -935,29 +1027,52 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             ),
         )
 
-    @staticmethod
-    async def _add_to_active_group_idempotent(
-        speaker: BoseSpeaker, group_id, guids
-    ) -> None:
-        """Add members to an active group, tolerating an already-matching group.
+    async def _set_active_group_idempotent(self, guids: list[Any]) -> None:
+        """Create an active group, tolerating an already-matching group."""
+        try:
+            await self.speaker.set_active_group(guids)
+        except BoseRequestException as err:
+            if "No changes to active group" in str(err):
+                _LOGGER.debug(
+                    "Bose group already matches the requested members, "
+                    "treating set_active_group as a no-op: %s",
+                    err,
+                )
+                return
+            raise
 
-        Bose returns HTTP 500 "Error #17 - No changes to active group. No
-        products added/removed, no role changes" when the requested membership
-        already matches the speaker's current group. Home Assistant service
-        calls are expected to be idempotent - automations re-assert desired
-        state routinely - so treat that specific response as success rather
-        than letting it surface as an unhandled BoseRequestException.
+    async def _add_to_active_group_idempotent(
+        self, speaker: BoseSpeaker, group_id, guids: list[Any]
+    ) -> bool:
+        """Add members to an active group, handling Bose Error #17 cleanly.
+
+        Returns True if the group is now in sync (added or already matching),
+        or False if Bose rejected the group_id as stale (another Error #17),
+        in which case local group state is cleared so the caller can fall back
+        to creating a fresh group with set_active_group().
         """
         try:
             await speaker.add_to_active_group(group_id, guids)
+            return True
         except BoseRequestException as err:
-            if "No changes to active group" in str(err):
+            err_str = str(err)
+            if "No changes to active group" in err_str:
                 _LOGGER.debug(
                     "Bose group already matches the requested members, "
                     "treating join as a no-op: %s",
                     err,
                 )
-                return
+                return True
+            if "Error #17" in err_str:
+                _LOGGER.debug(
+                    "Bose rejected activeGroupId %s during join (%s); "
+                    "clearing stale group state to recreate the group",
+                    group_id,
+                    err,
+                )
+                self._attr_group_members = []
+                self._active_group_id = None
+                return False
             raise
 
     async def _leave_group_idempotent(self, coro) -> None:
@@ -1003,6 +1118,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             .get("system_info", {})
             .get("guid", None)
             for entity in entities
+            if entity is not None
         ]
 
         if self._active_group_id is not None:
@@ -1010,49 +1126,58 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
                 self._attr_group_members[0] if self._attr_group_members else None
             )
 
+            target_speaker = self.speaker
             if master_id is not None and master_id != self.entity_id:
-                _LOGGER.warning(
-                    "Speakers can only join the master of the group, which is %s",
-                    master_id,
-                )
-                _LOGGER.warning("Running action on master speaker")
-                master: BoseSpeaker = self.hass.data[DOMAIN][
-                    registry.async_get(master_id).config_entry_id
-                ]["speaker"]
-                await self._add_to_active_group_idempotent(
-                    master, self._active_group_id, guids
-                )
-                return
+                master_entry = registry.async_get(master_id)
+                if (
+                    master_entry is not None
+                    and master_entry.config_entry_id in self.hass.data[DOMAIN]
+                ):
+                    _LOGGER.warning(
+                        "Speakers can only join the master of the group, which is %s",
+                        master_id,
+                    )
+                    _LOGGER.warning("Running action on master speaker")
+                    target_speaker = self.hass.data[DOMAIN][
+                        master_entry.config_entry_id
+                    ]["speaker"]
 
-            await self._add_to_active_group_idempotent(
-                self.speaker, self._active_group_id, guids
+            joined = await self._add_to_active_group_idempotent(
+                target_speaker, self._active_group_id, guids
             )
+            if not joined:
+                await self._set_active_group_idempotent(guids)
         else:
-            await self.speaker.set_active_group(guids)
+            await self._set_active_group_idempotent(guids)
         self.async_write_ha_state()
 
     async def async_unjoin_player(self) -> None:
-        """Unjoin the player from a group."""
-
+        """Unjoin the player from a group (idempotent when already ungrouped)."""
         if not self._attr_group_members:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="not_in_group",
-                translation_placeholders={"entity_id": self.entity_id},
+            _LOGGER.debug(
+                "Skipping unjoin for %s: speaker is not currently in a group",
+                self.entity_id,
             )
+            if self._active_group_id is not None:
+                self._active_group_id = None
+                self.async_write_ha_state()
+            return
 
         master_entity_id = self._attr_group_members[0]
 
         if self.entity_id == master_entity_id:
             await self._leave_group_idempotent(self.speaker.stop_active_groups())
         else:
+            if self._active_group_id is None:
+                self._attr_group_members = []
+                self.async_write_ha_state()
+                return
             master_entity = er.async_get(self.hass).async_get(master_entity_id)
             if master_entity is None:
-                raise ServiceValidationError(
-                    translation_domain=DOMAIN,
-                    translation_key="master_not_found",
-                    translation_placeholders={"entity_id": master_entity_id},
-                )
+                self._attr_group_members = []
+                self._active_group_id = None
+                self.async_write_ha_state()
+                return
             master_speaker = self.hass.data[DOMAIN][master_entity.config_entry_id][
                 "speaker"
             ]
@@ -1089,10 +1214,15 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             self._get_source_display_name(source) for source in self._attr_source_list
         ]
 
-        if self._attr_source == "Chromecast built-in":
-            return ["Chromecast built-in"] + renamed_list
+        if self._attr_source and "chromecast" in self._attr_source.lower():
+            return [self._attr_source] + renamed_list
 
         return renamed_list
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str | None]:
+        """Return the audio format the speaker is currently decoding."""
+        return {"audio_codec": self._audio_codec}
 
     @property
     def supported_features(self) -> MediaPlayerEntityFeature:  # pyright: ignore[reportIncompatibleVariableOverride]

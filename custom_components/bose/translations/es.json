@@ -12,7 +12,8 @@
       "wrong_account": "La cuenta que ingresaste no coincide con la cuenta utilizada al configurar este dispositivo. Por favor, usa la misma cuenta."
     },
     "error": {
-      "auth_failed": "La autenticación con tu cuenta BOSE ha fallado. Verifica tu dirección de correo electrónico y tu contraseña."
+      "auth_failed": "La autenticación con tu cuenta BOSE ha fallado. Verifica tu dirección de correo electrónico y tu contraseña.",
+      "login_failed": "No se pudo iniciar sesión en tu cuenta de Bose: {reason}"
     },
     "step": {
       "user": {
@@ -107,11 +108,12 @@
         "state": {
           "cec_active": "Predeterminado (CEC activo)",
           "cec_inactive": "Apagado (CEC inactivo)",
-          "option2": "Opción 2 (TVs antiguos)",
-          "option3": "Opción 3 (el control remoto no enciende el TV)",
-          "option4": "Opción 4 (el TV no envía audio a la barra de sonido)",
-          "option5": "Opción 5 (el TV no tiene audio)",
-          "option6": "Opción 6 (la barra de sonido permanece encendida)"
+          "option2": "Opción 2 (soluciona la mayoría de problemas con dispositivos antiguos)",
+          "option3": "Opción 3 (el mando del TV no enciende la barra de sonido)",
+          "option4": "Opción 4 (el TV reproduce el audio por sus propios altavoces)",
+          "option5": "Opción 5 (sin sonido tras volver a conectar al puerto HDMI del TV)",
+          "option6": "Opción 6 (el TV se vuelve a encender después de apagarlo)",
+          "option7": "Opción 7 (la barra de sonido y el TV no se encienden/apagan juntos)"
         }
       },
       "dual_mono": {
@@ -190,6 +192,12 @@
       },
       "av_sync": {
         "name": "Sincronización AV"
+      },
+      "midrange": {
+        "name": "Medios"
+      },
+      "system_surround_level": {
+        "name": "Sonido envolvente"
       }
     }
   },
@@ -232,6 +240,26 @@
     }
   },
   "services": {
+    "connect_bluetooth_device": {
+      "description": "Conectar un dispositivo Bluetooth emparejado por dirección MAC. Después pasa a ser la fuente del altavoz.",
+      "name": "Conectar dispositivo Bluetooth",
+      "fields": {
+        "mac_address": {
+          "description": "La dirección MAC del dispositivo Bluetooth que se desea conectar.",
+          "name": "Dirección MAC"
+        }
+      }
+    },
+    "disconnect_bluetooth_device": {
+      "description": "Desconectar un dispositivo Bluetooth por dirección MAC.",
+      "name": "Desconectar dispositivo Bluetooth",
+      "fields": {
+        "mac_address": {
+          "description": "La dirección MAC del dispositivo Bluetooth que se desea desconectar.",
+          "name": "Dirección MAC"
+        }
+      }
+    },
     "remove_bluetooth_device": {
       "description": "Eliminar un dispositivo Bluetooth emparejado por dirección MAC.",
       "fields": {
@@ -259,6 +287,10 @@
         }
       },
       "name": "Enviar solicitud personalizada"
+    },
+    "set_bluetooth_pairable": {
+      "description": "Poner el altavoz en modo de emparejamiento Bluetooth para que un nuevo dispositivo pueda emparejarse.",
+      "name": "Activar emparejamiento Bluetooth"
     }
   }
 }

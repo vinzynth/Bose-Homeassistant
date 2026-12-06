@@ -12,7 +12,8 @@
       "wrong_account": "The account you entered does not match the account used when setting up this device. Please use the same account."
     },
     "error": {
-      "auth_failed": "Authentication with your BOSE account failed. Please check your email address and password."
+      "auth_failed": "Authentication with your BOSE account failed. Please check your email address and password.",
+      "login_failed": "Signing in to your Bose account failed: {reason}"
     },
     "step": {
       "user": {
@@ -112,11 +113,12 @@
         "state": {
           "cec_active": "Default (CEC active)",
           "cec_inactive": "Off (CEC inactive)",
-          "option2": "Option 2 (older TVs)",
-          "option3": "Option 3 (remote does not power on TV)",
-          "option4": "Option 4 (TV no sound via soundbar)",
-          "option5": "Option 5 (TV no sound)",
-          "option6": "Option 6 (soundbar stays on)"
+          "option2": "Option 2 (fixes most issues with older devices)",
+          "option3": "Option 3 (TV remote does not turn on the soundbar)",
+          "option4": "Option 4 (TV plays audio through its own speakers)",
+          "option5": "Option 5 (no sound after reconnecting to the TV's HDMI port)",
+          "option6": "Option 6 (TV turns back on after switching off)",
+          "option7": "Option 7 (soundbar and TV do not power on/off together)"
         }
       },
       "dual_mono": {
@@ -187,6 +189,15 @@
       },
       "av_sync": {
         "name": "AV Sync"
+      },
+      "surround": {
+        "name": "Rear Speakers Gain"
+      },
+      "midrange": {
+        "name": "Midrange"
+      },
+      "system_surround_level": {
+        "name": "Surround"
       }
     }
   },
@@ -229,6 +240,26 @@
     }
   },
   "services": {
+    "connect_bluetooth_device": {
+      "description": "Connect a paired Bluetooth device by MAC address. It then becomes the speaker's source.",
+      "name": "Connect Bluetooth Device",
+      "fields": {
+        "mac_address": {
+          "description": "The MAC address of the Bluetooth device to connect.",
+          "name": "MAC Address"
+        }
+      }
+    },
+    "disconnect_bluetooth_device": {
+      "description": "Disconnect a Bluetooth device by MAC address.",
+      "name": "Disconnect Bluetooth Device",
+      "fields": {
+        "mac_address": {
+          "description": "The MAC address of the Bluetooth device to disconnect.",
+          "name": "MAC Address"
+        }
+      }
+    },
     "remove_bluetooth_device": {
       "description": "Remove a paired Bluetooth device by MAC address.",
       "fields": {
@@ -256,6 +287,10 @@
         }
       },
       "name": "Send Custom Request"
+    },
+    "set_bluetooth_pairable": {
+      "description": "Put the speaker into Bluetooth pairing mode, so a new device can pair with it.",
+      "name": "Enable Bluetooth Pairing"
     }
   }
 }
