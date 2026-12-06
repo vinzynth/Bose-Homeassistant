@@ -298,3 +298,50 @@ def test_media_player_unique_id_prefers_system_info_name():
         entry,
     )
     assert missing_name.unique_id == "guid-portable_portable_smart_speaker"
+
+
+def test_connecting_status_maps_to_buffering_without_warning(caplog):
+    """Bose firmware CONNECTING state during grouping maps cleanly to BUFFERING."""
+    from homeassistant.components.media_player import MediaPlayerState
+
+    player = object.__new__(BoseMediaPlayer)
+    player._is_on = True  # noqa: SLF001
+    player._available_sources = {}  # noqa: SLF001
+    player._linked_media_players = {}  # noqa: SLF001
+
+    with caplog.at_level("WARNING"):
+        player._parse_now_playing({"state": {"status": "CONNECTING"}})  # noqa: SLF001
+
+    assert player._attr_state == MediaPlayerState.BUFFERING  # noqa: SLF001
+    assert "State not implemented" not in caplog.text
+
+
+def test_migrate_unique_id_does_not_warn_for_ignored_discovery_entry(caplog):
+    """An ignored Zeroconf discovery entry must not log a false duplicate warning."""
+    from homeassistant.config_entries import SOURCE_IGNORE
+
+    ignored = SimpleNamespace(
+        entry_id="ign-1",
+        title="Bose Portable",
+        unique_id="guid-1",
+        source=SOURCE_IGNORE,
+        data={"guid": "guid-1"},
+    )
+    legacy = SimpleNamespace(
+        entry_id="real-1",
+        title="Portable Smart Speaker",
+        unique_id=None,
+        source="user",
+        data={"guid": "guid-1"},
+    )
+    hass = SimpleNamespace(
+        config_entries=SimpleNamespace(
+            async_entry_for_domain_unique_id=lambda _domain, _guid: ignored,
+            async_update_entry=lambda *a, **kw: None,
+        )
+    )
+
+    with caplog.at_level("WARNING"):
+        bose.async_migrate_unique_id(hass, legacy)
+
+    assert "is a duplicate of" not in caplog.text

@@ -393,7 +393,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
                     self._attr_state = MediaPlayerState.PLAYING
                 case "PAUSED":
                     self._attr_state = MediaPlayerState.PAUSED
-                case "BUFFERING":
+                case "BUFFERING" | "CONNECTING":
                     self._attr_state = MediaPlayerState.BUFFERING
                 case "STOPPED" | None:
                     if self._is_on:
@@ -1224,12 +1224,18 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         registry = er.async_get(self.hass)
         entities = [registry.async_get(entity_id) for entity_id in group_members]
 
+        domain_data = self.hass.data.get(DOMAIN, {})
         guids = [
-            self.hass.data[DOMAIN][entity.config_entry_id]
-            .get("system_info", {})
-            .get("guid", None)
+            guid
             for entity in entities
-            if entity is not None
+            if entity is not None and entity.config_entry_id in domain_data
+            if (
+                guid := domain_data[entity.config_entry_id]
+                .get("system_info", {})
+                .get("guid")
+                or domain_data[entity.config_entry_id].get("config", {}).get("guid")
+            )
+            is not None
         ]
 
         if self._active_group_id is not None:
@@ -1289,9 +1295,15 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
                 self._active_group_id = None
                 self.async_write_ha_state()
                 return
-            master_speaker = self.hass.data[DOMAIN][master_entity.config_entry_id][
-                "speaker"
-            ]
+            master_entry_data = self.hass.data.get(DOMAIN, {}).get(
+                master_entity.config_entry_id
+            )
+            if not master_entry_data or "speaker" not in master_entry_data:
+                self._attr_group_members = []
+                self._active_group_id = None
+                self.async_write_ha_state()
+                return
+            master_speaker = master_entry_data["speaker"]
             await self._leave_group_idempotent(
                 master_speaker.remove_from_active_group(
                     self._active_group_id, [self._device_id]

@@ -7,7 +7,7 @@ from pybose.BoseAuth import BoseAuth, BoseAuthRejectedError
 from pybose.BoseResponse import Accessories, NetworkStateEnum
 from pybose.BoseSpeaker import BoseRequestException, BoseSpeaker
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntry
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
@@ -47,6 +47,14 @@ def async_migrate_unique_id(hass: HomeAssistant, config_entry: ConfigEntry) -> N
 
     owner = hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, guid)
     if owner is not None and owner.entry_id != config_entry.entry_id:
+        if getattr(owner, "source", None) == SOURCE_IGNORE:
+            _LOGGER.debug(
+                "Ignored discovery entry %s holds unique id %s for %s; skipping migration",
+                owner.title,
+                guid,
+                config_entry.title,
+            )
+            return
         _LOGGER.warning(
             "Config entry %s is a duplicate of %s (same speaker %s), remove one of them",
             config_entry.title,
@@ -63,6 +71,22 @@ def async_migrate_unique_id(hass: HomeAssistant, config_entry: ConfigEntry) -> N
 
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
     """Set up Bose integration from a config entry."""
+    guid = config_entry.data.get("guid")
+    if config_entry.unique_id is None and guid:
+        owner = hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, guid)
+        if (
+            owner is not None
+            and owner.entry_id != config_entry.entry_id
+            and getattr(owner, "source", None) == SOURCE_IGNORE
+        ):
+            _LOGGER.info(
+                "Removing stale ignored discovery entry %s so %s can adopt unique id %s",
+                owner.title,
+                config_entry.title,
+                guid,
+            )
+            await hass.config_entries.async_remove(owner.entry_id)
+
     async_migrate_unique_id(hass, config_entry)
 
     auth = BoseAuth()
