@@ -57,7 +57,15 @@ class BoseCoordinator(DataUpdateCoordinator[BoseCoordinatorData]):
         self.data = BoseCoordinatorData()
 
         # Attach receiver to cache messages
-        self.speaker.attach_receiver(self._cache_message)  # type: ignore[arg-type]
+        self._receiver_id: int | None = self.speaker.attach_receiver(
+            self._cache_message  # type: ignore[arg-type]
+        )
+
+    def detach(self) -> None:
+        """Detach the coordinator's push receiver from the speaker."""
+        if self._receiver_id is not None:
+            self.speaker.detach_receiver(self._receiver_id)
+            self._receiver_id = None
 
     def _cache_message(self, data: dict[str, Any] | Any) -> None:
         """Cache incoming messages from the speaker."""
@@ -71,8 +79,8 @@ class BoseCoordinator(DataUpdateCoordinator[BoseCoordinatorData]):
                 _LOGGER.debug("Received non-dict message that couldn't be converted")
                 return
 
-        resource = data.get("header", {}).get("resource")
-        body = data.get("body", {})
+        resource = (data.get("header") or {}).get("resource")
+        body = data.get("body") or {}
 
         if resource:
             cached = CachedMessage(

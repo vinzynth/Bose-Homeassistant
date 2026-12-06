@@ -37,17 +37,34 @@ class BoseBaseEntity(Entity):
         receiver_id = speaker.attach_receiver(handler)
         self.async_on_remove(lambda: speaker.detach_receiver(receiver_id))
 
+    def _get_base_device_id(self) -> str:
+        """Return a stable device identifier, falling back to config_entry guid."""
+        device_id = self.speaker.get_device_id()
+        if device_id:
+            return cast(str, device_id)
+        entry = getattr(self, "config_entry", None) or getattr(
+            self, "_config_entry", None
+        )
+        if entry is not None and entry.data.get("guid"):
+            return cast(str, entry.data["guid"])
+        return cast(str, device_id)
+
+    def _safe_write_ha_state(self) -> None:
+        """Write state only when the entity is registered in Home Assistant."""
+        if getattr(self, "hass", None) is not None and getattr(self, "entity_id", None):
+            self.async_write_ha_state()
+
     @cached_property
     def device_info(self) -> DeviceInfo:
         """Return the device info of the entity."""
         return DeviceInfo(
-            identifiers={(DOMAIN, cast(str, self.speaker.get_device_id()))},
+            identifiers={(DOMAIN, self._get_base_device_id())},
         )
 
     @cached_property
     def unique_id(self) -> str:
         """Return a unique ID for this entity."""
-        base_id = cast(str, self.speaker.get_device_id())
+        base_id = self._get_base_device_id()
 
         if (
             hasattr(self, "_cf_unique_id")

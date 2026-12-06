@@ -414,31 +414,22 @@ async def reconnection_monitor(
 
                         if new_speaker:
                             try:
-                                await speaker.disconnect()
+                                await new_speaker.disconnect()
                             except Exception:  # noqa: BLE001
                                 pass
 
-                            hass.data[DOMAIN][config_entry.entry_id]["speaker"] = (
-                                new_speaker
-                            )
-                            coordinator = hass.data[DOMAIN][config_entry.entry_id].get(
-                                "coordinator"
-                            )
-                            if coordinator:
-                                coordinator.speaker = new_speaker
-                                new_speaker.attach_receiver(
-                                    coordinator._cache_message  # noqa: SLF001
-                                )
-
-                            await new_speaker.subscribe()
-
                             _LOGGER.info(
-                                "Successfully reconnected to device %s at %s",
+                                "Device %s is back online at %s; reloading entry so all entities rebind cleanly",
                                 config_entry.data["guid"],
                                 device["ip"],
                             )
-                            found = True
-                        break
+                            # Reloading the config entry cleanly detaches all
+                            # old entities/receivers/Chromecast connections and
+                            # binds every platform to a fresh BoseSpeaker.
+                            hass.config_entries.async_schedule_reload(
+                                config_entry.entry_id
+                            )
+                            return
 
                 if not found:
                     _LOGGER.warning(
@@ -455,15 +446,6 @@ async def reconnection_monitor(
 
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    # Disconnect from the speaker
-    speaker: BoseSpeaker = hass.data[DOMAIN][config_entry.entry_id].get("speaker")
-    if speaker:
-        await speaker.disconnect()
-
-    # Remove our stored data
-    hass.data[DOMAIN].pop(config_entry.entry_id, None)
-
-    # Unload each platform we originally set up
     platforms = [
         "media_player",
         "select",
@@ -479,6 +461,16 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
             config_entry, platform
         )
         unload_ok = unload_ok and ok
+
+    entry_data = hass.data.get(DOMAIN, {}).pop(config_entry.entry_id, None) or {}
+    coordinator: BoseCoordinator | None = entry_data.get("coordinator")
+    if coordinator is not None:
+        coordinator.detach()
+
+    # Disconnect from the speaker after platforms have detached receivers
+    speaker: BoseSpeaker | None = entry_data.get("speaker")
+    if speaker:
+        await speaker.disconnect()
 
     return unload_ok
 
@@ -533,7 +525,10 @@ def setup(hass: HomeAssistant, config: ConfigEntry) -> bool:
 
     def speaker_for_call(call: ServiceCall) -> BoseSpeaker:
         """Return the speaker of the Bose device a service call targets."""
-        ha_device_id = call.data["device_id"]
+        raw_device_id = call.data["device_id"]
+        ha_device_id = (
+            raw_device_id[0] if isinstance(raw_device_id, list) else str(raw_device_id)
+        )
 
         device_registry = dr.async_get(hass)
         device_entry = device_registry.async_get(ha_device_id)
@@ -543,7 +538,11 @@ def setup(hass: HomeAssistant, config: ConfigEntry) -> bool:
                 translation_key="config_entry_not_found",
                 translation_placeholders={"device_id": ha_device_id},
             )
-        speaker = hass.data[DOMAIN][device_entry.primary_config_entry]["speaker"]
+        speaker = (
+            hass.data.get(DOMAIN, {})
+            .get(device_entry.primary_config_entry, {})
+            .get("speaker")
+        )
 
         if not speaker:
             raise ServiceValidationError(
@@ -619,10 +618,18 @@ async def registerAccessories(
     # async_get_or_create is deprecated, and its via_device_id replacement
     # only exists since Home Assistant 2026.8.
     for accessory in list(subs) + rears:
+        if not isinstance(accessory, dict):
+            continue
+        serial = accessory.get("serialnum")
+        if not serial or serial == "N/A":
+            _LOGGER.debug(
+                "Skipping accessory without valid serial number: %s", accessory
+            )
+            continue
         device = device_registry.async_get_or_create(
             config_entry_id=config_entry.entry_id,
-            identifiers={(DOMAIN, accessory.get("serialnum", "N/A"))},
-            serial_number=accessory.get("serialnum", "N/A"),
+            identifiers={(DOMAIN, serial)},
+            serial_number=serial,
             manufacturer="Bose",
             name=accessory.get("type", "").replace("_", " "),
             model=accessory.get("type", "").replace("_", " "),
@@ -641,7 +648,10 @@ async def connect_to_bose(
     data = config_entry.data
 
     speaker = BoseSpeaker(
-        host=data["ip"], bose_auth=auth, request_timeout=REQUEST_TIMEOUT
+        host=data["ip"],
+        device_id=data.get("guid"),
+        bose_auth=auth,
+        request_timeout=REQUEST_TIMEOUT,
     )
 
     try:

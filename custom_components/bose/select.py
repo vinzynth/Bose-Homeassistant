@@ -104,18 +104,22 @@ class BoseBaseSelect(BoseBaseEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         """Change the audio mode on the speaker."""
-
+        selected_human = option
+        api_option = option
         for real_option, huminzed_option in HUMINZED_OPTIONS.items():
             if option == huminzed_option:
-                option = real_option
+                api_option = real_option
                 break
 
-        await getattr(self.speaker, self._set_method)(option)
+        await getattr(self.speaker, self._set_method)(api_option)
+        self._attr_current_option = selected_human
+        self._safe_write_ha_state()
 
     def _parse_audio_mode(self, data, mode_type):
         self._attr_available = True
+        data = data or {}
         selected_audio = data.get(self._value_key)
-        supported = data.get("properties", {}).get(self._supported_key, [])
+        supported = (data.get("properties") or {}).get(self._supported_key) or []
         self._attr_options = [
             str(HUMINZED_OPTIONS.get(option, option))
             for option in supported
@@ -127,13 +131,12 @@ class BoseBaseSelect(BoseBaseEntity, SelectEntity):
         else:
             self._attr_current_option = selected_audio
 
-        if self.hass:
-            self.async_write_ha_state()
+        self._safe_write_ha_state()
 
     def _parse_message(self, data):
         """Parse real-time messages from the speaker."""
-        if data.get("header", {}).get("resource") == self._resource_path:
-            self._parse_audio_mode(data.get("body", {}), self._mode_class)
+        if (data.get("header") or {}).get("resource") == self._resource_path:
+            self._parse_audio_mode(data.get("body") or {}, self._mode_class)
 
     async def async_update(self) -> None:
         """Fetch the current audio mode."""
@@ -145,8 +148,7 @@ class BoseBaseSelect(BoseBaseEntity, SelectEntity):
             )
             if self._attr_available:
                 self._attr_available = False
-                if self.hass:
-                    self.async_write_ha_state()
+                self._safe_write_ha_state()
             return
         self._parse_audio_mode(data, self._mode_class)
 

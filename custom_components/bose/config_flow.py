@@ -329,9 +329,20 @@ class BoseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if not guid:
             return self.async_abort(reason="no_guid")
 
+        # Avoid overwriting a working IPv4 config with an IPv6 address (e.g.
+        # fe80:: link-local after a power cycle), which breaks wss://<host>:8082.
+        is_ipv4 = ":" not in str(discovery_info.host)
+        updates = {"ip": discovery_info.host} if is_ipv4 else None
+
         await self.async_set_unique_id(guid)
-        self._abort_if_unique_id_configured(updates={"ip": discovery_info.host})
-        if self._entry_for_guid(guid) is not None:
+        self._abort_if_unique_id_configured(updates=updates)
+        existing_entry = self._entry_for_guid(guid)
+        if existing_entry is not None:
+            if is_ipv4 and existing_entry.data.get("ip") != discovery_info.host:
+                self.hass.config_entries.async_update_entry(
+                    existing_entry,
+                    data={**existing_entry.data, "ip": discovery_info.host},
+                )
             return self.async_abort(reason="already_configured")
 
         self._discovered_device = {

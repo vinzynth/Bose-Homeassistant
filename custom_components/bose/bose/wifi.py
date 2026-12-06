@@ -32,16 +32,20 @@ class BoseWifiBase:
         self._attr_device_info = {
             "identifiers": {(DOMAIN, config_entry.data["guid"])},
         }
-
-        self.speaker.attach_receiver(self._parse_message)
         self.hass = hass
 
     def _parse_message(self, data):
         """Parse real-time messages from the speaker."""
-        if data.get("header", {}).get("resource") == "/network/wifi/status":
-            self.update_from_wifi_status(WifiStatus(data.get("body")))
-            if self.hass and hasattr(self, "async_write_ha_state"):
-                self.async_write_ha_state()
+        if (data.get("header") or {}).get("resource") == "/network/wifi/status":
+            body = data.get("body")
+            if body is not None:
+                self.update_from_wifi_status(WifiStatus(body))
+                if (
+                    getattr(self, "hass", None)
+                    and getattr(self, "entity_id", None)
+                    and hasattr(self, "async_write_ha_state")
+                ):
+                    self.async_write_ha_state()
 
     def update_from_wifi_status(self, wifi_status: WifiStatus):
         """Implemented in sensor."""

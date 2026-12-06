@@ -48,14 +48,16 @@ class BoseBatteryBase:
         self._attr_device_info = {
             "identifiers": {(DOMAIN, config_entry.data["guid"])},
         }
-
-        self.speaker.attach_receiver(self._parse_message)
         self.hass = hass
 
     def _parse_message(self, data):
         """Parse real-time messages from the speaker."""
-        if data.get("header", {}).get("resource") == "/system/battery":
-            self.update_from_battery_status(Battery(data.get("body")))
+        if (data.get("header") or {}).get("resource") == "/system/battery":
+            body = data.get("body")
+            if body is not None:
+                self.update_from_battery_status(Battery(body))
+                if getattr(self, "hass", None) and getattr(self, "entity_id", None):
+                    self.async_write_ha_state()
 
     def update_from_battery_status(self, battery_status: Battery):
         """Implmented in sensor."""

@@ -23,13 +23,19 @@ async def async_setup_entry(
     """Set up Bose buttons."""
     speaker: BoseSpeaker = hass.data[DOMAIN][config_entry.entry_id]["speaker"]
 
-    presets = (
-        (await speaker.get_product_settings()).get("presets", None).get("presets", [])
-    )
+    try:
+        product_settings = await speaker.get_product_settings()
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("Could not read product settings for presets", exc_info=True)
+        product_settings = {}
+
+    raw_presets = ((product_settings or {}).get("presets") or {}).get("presets")
+    presets = raw_presets if isinstance(raw_presets, dict) else {}
 
     entities: list[BoseBaseEntity] = [
         BosePresetbutton(speaker, config_entry, preset, presetNum)
         for presetNum, preset in presets.items()
+        if preset is not None
     ]
 
     # Add Bluetooth pairing button if Bluetooth is supported
@@ -43,20 +49,21 @@ async def async_setup_entry(
     )
 
     def parse_message(data):
-        resource = data.get("header", {}).get("resource")
-        body = data.get("body", {})
+        resource = (data.get("header") or {}).get("resource")
+        body = data.get("body") or {}
         if resource == "/system/productSettings":
-            presets = body.get("presets", {}).get("presets", {})
+            raw = (body.get("presets") or {}).get("presets")
+            presets_map = raw if isinstance(raw, dict) else {}
 
             processed_presets = []
             for entity in entities:
                 # Only BosePresetbutton instances implement update_preset
                 if isinstance(entity, BosePresetbutton):
-                    entity.update_preset(presets.get(entity.preset_num))
+                    entity.update_preset(presets_map.get(entity.preset_num))
                     processed_presets.append(entity.preset_num)
 
-            for presetNum, preset in presets.items():
-                if presetNum not in processed_presets:
+            for presetNum, preset in presets_map.items():
+                if presetNum not in processed_presets and preset is not None:
                     entity = BosePresetbutton(speaker, config_entry, preset, presetNum)
                     entities.append(entity)
                     async_add_entities(
@@ -82,6 +89,7 @@ class BosePresetbutton(BoseBaseEntity, ButtonEntity):
 
         BoseBaseEntity.__init__(self, speaker)
         self._speaker = speaker
+        self._cf_unique_id = f"preset_{presetNum}"
         self._attr_name = f"Preset {presetNum}"
         self._preset = preset
         self.preset_num = presetNum
@@ -89,24 +97,36 @@ class BosePresetbutton(BoseBaseEntity, ButtonEntity):
         self._attr_icon = "mdi:folder-play"
         self.update_preset(preset)
 
-    def update_preset(self, preset: Preset) -> None:
+    def update_preset(self, preset: Preset | None) -> None:
         """Update the preset."""
         self._preset = preset
-        self._attr_name = (
-            preset.get("actions")[0].get("payload").get("contentItem").get("name")
+        if not preset:
+            self._attr_available = False
+            self._attr_name = f"Preset {self.preset_num}"
+            self._attr_entity_picture = None
+            self._safe_write_ha_state()
+            return
+
+        actions = preset.get("actions") or []
+        content_item = (
+            (actions[0].get("payload") or {}).get("contentItem") or {}
+            if actions and isinstance(actions[0], dict)
+            else {}
         )
-        self.entity_picture = (
-            preset.get("actions")[0].get("payload").get("contentItem").get("imageUrl")
-        )
-        self._attr_entity_picture = (
-            preset.get("actions")[0].get("payload").get("contentItem").get("imageUrl")
-        )
-        if self.hass:
+        self._attr_available = True
+        self._attr_name = content_item.get("name") or f"Preset {self.preset_num}"
+        image_url = content_item.get("imageUrl")
+        self.entity_picture = image_url
+        self._attr_entity_picture = image_url
+        if getattr(self, "hass", None) and getattr(self, "entity_id", None):
             er.async_get(self.hass).async_update_entity(self.entity_id)
             self.async_write_ha_state()
 
     async def async_press(self, **kwargs) -> None:
         """Press the button."""
+        if not self._preset:
+            _LOGGER.warning("Preset %s is not configured", self.preset_num)
+            return
         _LOGGER.info("Pressing button %s", self._attr_name)
         await self._speaker.request_playback_preset(
             self._preset,

@@ -1,0 +1,266 @@
+"""Regression tests for reliability and duplicate-entity audit fixes."""
+
+from types import SimpleNamespace
+
+import bose
+from bose import button, config_flow, registerAccessories
+from bose.const import DOMAIN
+from bose.media_player import BoseMediaPlayer
+from bose.select import BoseAudioSelect
+from bose.sensor import (
+    BoseBatteryLevelSensor,
+    BoseNetworkTypeSensor,
+    BoseWifiSignalSensor,
+)
+
+from .conftest import FakeCoordinator, FakeHass, FakeSpeaker
+
+
+async def test_reconnection_monitor_reloads_entry_instead_of_orphaning_entities(
+    monkeypatch,
+):
+    """When a power-cycled speaker returns, schedule a clean reload so all entities rebind."""
+    entry = SimpleNamespace(entry_id="e1", data={"guid": "guid-1", "ip": "10.0.0.5"})
+    old_speaker = SimpleNamespace(is_connected=lambda: False)
+    reloaded = []
+    disconnected = []
+
+    class ProbeSpeaker:
+        async def disconnect(self):
+            disconnected.append(True)
+
+    hass = SimpleNamespace(
+        data={DOMAIN: {"e1": {"speaker": old_speaker}}},
+        config_entries=SimpleNamespace(
+            async_get_entry=lambda entry_id: entry,
+            async_schedule_reload=lambda entry_id: reloaded.append(entry_id),
+        ),
+    )
+
+    async def no_sleep(_seconds):
+        return None
+
+    async def found_device(_hass):
+        return [{"guid": "guid-1", "ip": "10.0.0.5"}]
+
+    async def returns_probe(_hass, _entry, _auth):
+        return ProbeSpeaker()
+
+    monkeypatch.setattr(bose.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(bose.config_flow, "Discover_Bose_Devices", found_device)
+    monkeypatch.setattr(bose, "connect_to_bose", returns_probe)
+
+    await bose.reconnection_monitor(hass, entry, None)
+
+    assert disconnected == [True]
+    assert reloaded == ["e1"]
+
+
+async def test_connect_to_bose_passes_guid_as_device_id(monkeypatch):
+    """BoseSpeaker gets the stored guid upfront so get_device_id() is never None."""
+    captured = {}
+
+    class RecordingSpeaker:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        async def connect(self):
+            return None
+
+    monkeypatch.setattr(bose, "BoseSpeaker", RecordingSpeaker)
+    entry = SimpleNamespace(data={"ip": "10.0.0.5", "guid": "guid-123"})
+
+    speaker = await bose.connect_to_bose(None, entry, None)
+
+    assert speaker is not None
+    assert captured["device_id"] == "guid-123"
+    assert captured["host"] == "10.0.0.5"
+
+
+def test_entity_unique_id_falls_back_to_config_entry_guid():
+    """Entities never create 'None_...' unique IDs if speaker.get_device_id() is None."""
+    speaker = FakeSpeaker()
+    speaker.get_device_id = lambda: None
+    entry = SimpleNamespace(data={"guid": "guid-fallback"})
+    entity = BoseBatteryLevelSensor(speaker, entry, FakeHass(), FakeCoordinator(speaker))
+
+    assert entity.unique_id == "guid-fallback_battery_level"
+    assert entity.device_info == {"identifiers": {(DOMAIN, "guid-fallback")}}
+
+
+async def test_preset_button_has_stable_unique_id_and_handles_cleared_preset():
+    """Preset unique_id is keyed by preset slot, not mutable playlist name."""
+    speaker = FakeSpeaker()
+    entry = SimpleNamespace(entry_id="e1", data={"guid": "guid-1", "bose_person_id": "p1"})
+    preset_a = {
+        "actions": [
+            {"payload": {"contentItem": {"name": "Lofi Beats", "imageUrl": "http://img/1"}}}
+        ]
+    }
+    preset_b = {
+        "actions": [
+            {"payload": {"contentItem": {"name": "Jazz Mix", "imageUrl": "http://img/2"}}}
+        ]
+    }
+
+    btn = button.BosePresetbutton(speaker, entry, preset_a, "1")
+    first_uid = btn.unique_id
+    assert first_uid == "device-1_preset_1"
+    assert btn.name == "Lofi Beats"
+
+    # Renaming the preset must keep the exact same unique_id
+    btn.update_preset(preset_b)
+    assert btn.unique_id == first_uid
+    assert btn.name == "Jazz Mix"
+
+    # Deleting/clearing the preset must mark unavailable instead of crashing
+    btn.update_preset(None)
+    assert btn.available is False
+    assert btn.name == "Preset 1"
+
+
+async def test_button_setup_handles_null_presets():
+    """button.async_setup_entry must not crash when product settings have no presets."""
+    speaker = FakeSpeaker()
+
+    async def empty_settings():
+        return {"presets": None}
+
+    speaker.get_product_settings = empty_settings
+    hass = FakeHass()
+    hass.data = {DOMAIN: {"e1": {"speaker": speaker}}}
+    entry = SimpleNamespace(
+        entry_id="e1",
+        data={"guid": "guid-1"},
+        async_on_unload=lambda cb: None,
+    )
+    added = []
+
+    await button.async_setup_entry(
+        hass, entry, lambda entities, **kwargs: added.extend(entities)
+    )
+
+    assert added == []
+
+
+async def test_mixin_sensors_attach_receiver_only_once_in_added_to_hass():
+    """Battery, network, and WiFi sensors must not double-attach or leak receivers."""
+    entry = SimpleNamespace(data={"guid": "guid-1", "ip": "10.0.0.5"})
+
+    for cls in (BoseBatteryLevelSensor, BoseNetworkTypeSensor, BoseWifiSignalSensor):
+        speaker = FakeSpeaker()
+        entity = cls(speaker, entry, FakeHass(), FakeCoordinator(speaker))
+        # Not attached during __init__ (prevents leaks & disabled-entity crashes)
+        assert speaker.receivers == {}
+
+        await entity.async_added_to_hass()
+        assert len(speaker.receivers) == 1
+
+        for remove in entity._on_remove:  # noqa: SLF001
+            remove()
+        assert speaker.receivers == {}
+
+
+async def test_battery_push_notification_writes_ha_state():
+    """Real-time /system/battery push updates write state when entity is registered."""
+    speaker = FakeSpeaker()
+    entry = SimpleNamespace(data={"guid": "guid-1", "ip": "10.0.0.5"})
+    entity = BoseBatteryLevelSensor(speaker, entry, FakeHass(), FakeCoordinator(speaker))
+    entity.entity_id = "sensor.bose_battery"
+    writes = []
+    entity.async_write_ha_state = lambda: writes.append(entity.native_value)
+
+    await entity.async_added_to_hass()
+    speaker.notify("/system/battery", {"percent": 83})
+
+    assert entity.native_value == 83
+    assert writes == [83]
+
+
+async def test_zeroconf_does_not_overwrite_ipv4_with_ipv6(monkeypatch):
+    """IPv6 mDNS announcements must not overwrite a stored IPv4 speaker address."""
+    flow = config_flow.BoseConfigFlow()
+    flow.hass = FakeHass()
+    recorded = {}
+
+    async def fake_set_uid(uid):
+        recorded["uid"] = uid
+
+    def fake_abort_configured(updates=None):
+        recorded["updates"] = updates
+        raise config_flow.AbortFlow("already_configured")
+
+    flow.async_set_unique_id = fake_set_uid
+    flow._abort_if_unique_id_configured = fake_abort_configured  # noqa: SLF001
+
+    discovery = SimpleNamespace(
+        host="fe80::1234:5678",
+        name="Bose Soundbar._bose-passport._tcp.local.",
+        properties={"GUID": "guid-1"},
+    )
+
+    try:
+        await flow.async_step_zeroconf(discovery)
+    except config_flow.AbortFlow:
+        pass
+
+    assert recorded["uid"] == "guid-1"
+    assert recorded["updates"] is None
+
+
+async def test_register_accessories_skips_missing_serial(monkeypatch):
+    """Accessories without a valid serial number must not create a bogus 'N/A' device."""
+    created = []
+
+    class FakeDR:
+        def async_get_or_create(self, **kwargs):
+            created.append(kwargs)
+            return SimpleNamespace(id="dev-1", via_device_id="speaker-dev")
+
+        def async_update_device(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(bose.dr, "async_get", lambda _hass: FakeDR())
+    entry = SimpleNamespace(entry_id="e1", data={"guid": "guid-1"})
+
+    await registerAccessories(
+        FakeHass(),
+        entry,
+        {"subs": [{"type": "BASS_MODULE_700"}, {"serialnum": "N/A", "type": "SUB"}]},
+        "speaker-dev",
+    )
+
+    assert created == []
+
+
+def test_media_player_handles_null_now_playing_and_volume_fields():
+    """Null nested fields from Bose firmware must not crash parsing."""
+    player = object.__new__(BoseMediaPlayer)
+    player._is_on = True  # noqa: SLF001
+    player._available_sources = {}  # noqa: SLF001
+    player._linked_media_players = {}  # noqa: SLF001
+
+    player._parse_now_playing(  # noqa: SLF001
+        {
+            "state": {"status": "STOPPED", "timeIntoTrack": None},
+            "source": None,
+            "container": None,
+            "metadata": {"trackName": None, "duration": None},
+            "track": None,
+        }
+    )
+    player._parse_audio_volume({"value": None, "muted": None})  # noqa: SLF001
+
+    assert player._attr_media_duration == 999  # noqa: SLF001
+    assert player._attr_media_position == 0  # noqa: SLF001
+    assert player._attr_volume_level == 0.0  # noqa: SLF001
+
+
+def test_select_handles_null_properties():
+    """Select entity must tolerate properties: None in speaker payloads."""
+    speaker = FakeSpeaker()
+    entity = BoseAudioSelect(speaker, {"productName": "Test"}, None, FakeHass())
+    entity._parse_audio_mode({"value": "NORMAL", "properties": None}, object)  # noqa: SLF001
+
+    assert entity.current_option == "normal"
+    assert entity.options == []

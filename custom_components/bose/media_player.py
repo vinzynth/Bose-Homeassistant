@@ -102,7 +102,10 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         self._attr_source_list: list[str] = []
         self._active_group_id = None
         self._attr_translation_key = "media_player"
-        self._cf_unique_id = system_info["name"]
+        self._cf_unique_id = (
+            config_entry.data.get("name") or system_info.get("name") or "media_player"
+        )
+        self._guid = config_entry.data.get("guid") or system_info.get("guid")
         self._available_sources: dict[str, dict] = {
             "Optical": {"source": "PRODUCT", "sourceAccount": "AUX_DIGITAL"},
             "Cinch": {"source": "PRODUCT", "sourceAccount": "AUX_ANALOG"},
@@ -115,19 +118,32 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         self._speaker_ip = config_entry.data.get("ip")
         self._linked_media_players: dict[str, str] = {}
         self._source_renames: dict[str, str] = {}
+        self._unsub_linked_listeners = None
         self._config_entry = config_entry
 
-        hass.async_create_task(self.async_update())
+        hass.async_create_task(self._async_initial_update())
 
         if "media_entities" not in hass.data[DOMAIN]:
             hass.data[DOMAIN]["media_entities"] = {}
-        hass.data[DOMAIN]["media_entities"][system_info.get("guid")] = self
+        if self._guid:
+            hass.data[DOMAIN]["media_entities"][self._guid] = self
 
         hass.async_create_task(self._async_setup_chromecast())
 
         self._load_linked_media_players()
 
         self._setup_linked_player_listeners()
+
+    async def _async_initial_update(self) -> None:
+        """Run the initial refresh without leaving an unretrieved task exception."""
+        try:
+            await self.async_update()
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug(
+                "Initial media player update failed for %s",
+                self._speaker_ip,
+                exc_info=True,
+            )
 
     async def async_added_to_hass(self) -> None:
         """Follow option changes made in the options flow."""
@@ -197,13 +213,15 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
                         self.async_write_ha_state()
                         break
 
+        if self._unsub_linked_listeners is not None:
+            self._unsub_linked_listeners()
+            self._unsub_linked_listeners = None
+
         if self._linked_media_players:
-            self._config_entry.async_on_unload(
-                async_track_state_change_event(
-                    self.hass,
-                    list(self._linked_media_players.values()),
-                    _linked_player_state_changed,
-                )
+            self._unsub_linked_listeners = async_track_state_change_event(
+                self.hass,
+                list(self._linked_media_players.values()),
+                _linked_player_state_changed,
             )
 
     async def _async_options_updated(self) -> None:
@@ -277,8 +295,8 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
     def _parse_message(self, data):
         """Parse the message from the speaker."""
 
-        resource = data.get("header", {}).get("resource")
-        body = data.get("body", {})
+        resource = (data.get("header") or {}).get("resource")
+        body = data.get("body") or {}
         if resource == "/audio/volume":
             self._parse_audio_volume(AudioVolume(body))
         elif resource == "/system/power/control":
@@ -299,7 +317,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         elif resource == "/bluetooth/source/status":
             self._parse_bluetooth_source_status(BluetoothSourceStatus(body))
 
-        self.async_write_ha_state()
+        self._safe_write_ha_state()
 
     def _parse_grouping(self, data: dict):
         active_groups = data.get("activeGroups", {})
@@ -336,8 +354,9 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         self._active_group_id = active_group.get("activeGroupId")
 
     def _parse_audio_volume(self, data: AudioVolume):
-        self._attr_volume_level = data.get("value", 0) / 100
-        self._attr_is_volume_muted = data.get("muted")
+        val = (data or {}).get("value")
+        self._attr_volume_level = (val if isinstance(val, (int, float)) else 0) / 100
+        self._attr_is_volume_muted = bool((data or {}).get("muted", False))
 
     async def _refresh_audio_format(self) -> None:
         """Read the format the speaker is decoding, if it reports one at all."""
@@ -359,8 +378,16 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         self._audio_codec = f"{codec} · {channels}" if channels else codec
 
     def _parse_now_playing(self, data: ContentNowPlaying):
+        data = data or {}
+        state_obj = data.get("state") or {}
+        source_obj = data.get("source") or {}
+        container_obj = data.get("container") or {}
+        content_item = container_obj.get("contentItem") or {}
+        metadata_obj = data.get("metadata") or {}
+        track_obj = data.get("track") or {}
+
         try:
-            status = data.get("state", {}).get("status")
+            status = state_obj.get("status")
             match status:
                 case "PLAY":
                     self._attr_state = MediaPlayerState.PLAYING
@@ -380,20 +407,19 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             self._attr_state = MediaPlayerState.ON
 
         self._now_playing_result: ContentNowPlaying = data
-        self._attr_source = data.get("source", {}).get("sourceDisplayName", None)
+        self._attr_source = source_obj.get("sourceDisplayName", None)
 
         if self._attr_source and "chromecast" in self._attr_source.lower():
             return
 
         # Handle special case for TV source (needs to be determined before linked player check)
         if (
-            data.get("container", {}).get("contentItem", {}).get("source") == "PRODUCT"
-            and data.get("container", {}).get("contentItem", {}).get("sourceAccount")
-            == "TV"
+            content_item.get("source") == "PRODUCT"
+            and content_item.get("sourceAccount") == "TV"
         ):
             self._attr_source = "TV"
 
-        if data.get("source", {}).get("sourceID") == "BLUETOOTH":
+        if source_obj.get("sourceID") == "BLUETOOTH":
             # Fetch active Bluetooth device asynchronously to avoid using await in sync parser
             if getattr(self, "hass", None) is not None:
                 self.hass.async_create_task(
@@ -401,17 +427,15 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
                 )
         else:
             for name, source_data in self._available_sources.items():
-                if data.get("container", {}).get("contentItem", {}).get(
-                    "source"
-                ) == source_data.get("source"):
+                if content_item.get("source") == source_data.get("source"):
                     if source_data.get("source") in ("SPOTIFY", "AMAZON", "DEEZER"):
-                        if data.get("container", {}).get("contentItem", {}).get(
-                            "sourceAccount"
-                        ) != source_data.get("accountId"):
+                        if content_item.get("sourceAccount") != source_data.get(
+                            "accountId"
+                        ):
                             continue
-                    elif source_data.get("sourceAccount") != data.get(
-                        "container", {}
-                    ).get("contentItem", {}).get("sourceAccount"):
+                    elif source_data.get("sourceAccount") != content_item.get(
+                        "sourceAccount"
+                    ):
                         continue
 
                     self._attr_source = name
@@ -422,14 +446,20 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             self._update_from_linked_media_player(linked_entity_id)
             return
 
-        self._attr_media_title = data.get("metadata", {}).get("trackName")
-        self._attr_media_artist = data.get("metadata", {}).get("artist")
-        self._attr_media_album_name = data.get("metadata", {}).get("album")
-        self._attr_media_duration = int(data.get("metadata", {}).get("duration", 999))
-        self._attr_media_position = int(data.get("state", {}).get("timeIntoTrack", 0))
+        self._attr_media_title = metadata_obj.get("trackName")
+        self._attr_media_artist = metadata_obj.get("artist")
+        self._attr_media_album_name = metadata_obj.get("album")
+        raw_duration = metadata_obj.get("duration")
+        self._attr_media_duration = (
+            int(raw_duration) if raw_duration is not None else 999
+        )
+        raw_position = state_obj.get("timeIntoTrack")
+        self._attr_media_position = (
+            int(raw_position) if raw_position is not None else 0
+        )
         self._attr_media_position_updated_at = dt_util.utcnow()
         self._attr_media_image_url = (
-            data.get("track", {}).get("contentItem", {}).get("containerArt")
+            (track_obj.get("contentItem") or {}).get("containerArt")
         )
 
         if self._attr_source == "TV":
@@ -442,7 +472,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
 
     def _parse_bluetooth_sink_list(self, data: BluetoothSinkList) -> None:
         """Parse Bluetooth sink list."""
-        devices = data.get("devices", [])
+        devices = (data or {}).get("devices") or []
         for device in devices:
             mac = device.get("mac", "")
             name = device.get("name", "Unknown Device")
@@ -456,10 +486,10 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
 
     def _parse_bluetooth_sink_status(self, data: BluetoothSinkStatus) -> None:
         """Parse Bluetooth sink status."""
-        active_device = data.get("activeDevice")
+        active_device = (data or {}).get("activeDevice")
 
         # Update Bluetooth devices from status
-        devices = data.get("devices", [])
+        devices = (data or {}).get("devices") or []
         for device in devices:
             mac = device.get("mac", "")
             name = device.get("name", "Unknown Device")
@@ -490,7 +520,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
 
     def _parse_bluetooth_source_status(self, data: BluetoothSourceStatus) -> None:
         """Parse Bluetooth source status."""
-        devices = data.get("devices", [])
+        devices = (data or {}).get("devices") or []
         for device in devices:
             mac = device.get("mac", "")
             name = device.get("name", "Unknown Device")
@@ -561,9 +591,9 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         if active_device and active_device in self._bluetooth_devices:
             bluetooth_device = self._bluetooth_devices[active_device]
             self._attr_source = f"Bluetooth: {bluetooth_device['name']}"
-            self.async_write_ha_state()
             if self._attr_source not in self._attr_source_list:
                 self._attr_source_list.append(self._attr_source)
+            self._safe_write_ha_state()
 
     async def async_update(self) -> None:
         """Fetch new state data from the speaker."""
@@ -651,7 +681,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             if linked_entity_id:
                 self._update_from_linked_media_player(linked_entity_id)
 
-        self.async_write_ha_state()
+        self._safe_write_ha_state()
 
     async def async_select_source(self, source: str) -> None:
         """Select an input source on the speaker."""
@@ -883,8 +913,22 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             ) from err
 
     async def async_will_remove_from_hass(self) -> None:
-        """Close the Chromecast connection, which nothing else closes (#125)."""
+        """Clean up listeners, registry entry, and Chromecast connection (#125)."""
         await super().async_will_remove_from_hass()
+
+        unsub = getattr(self, "_unsub_linked_listeners", None)
+        if unsub is not None:
+            unsub()
+            self._unsub_linked_listeners = None
+
+        guid = getattr(self, "_guid", None)
+        if guid and getattr(self, "hass", None) is not None:
+            hass_data = getattr(self.hass, "data", None)
+            if isinstance(hass_data, dict):
+                media_entities = hass_data.get(DOMAIN, {}).get("media_entities")
+                if isinstance(media_entities, dict) and media_entities.get(guid) is self:
+                    media_entities.pop(guid, None)
+
         device = self._chromecast_device
         self._chromecast_device = None
         self._media_controller = None
@@ -900,6 +944,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             _LOGGER.warning("No speaker IP available for Chromecast setup")
             return
 
+        browser = None
         try:
             _LOGGER.debug("Discovering Chromecast on %s", self._speaker_ip)
 
@@ -909,7 +954,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             # Create a simple cast listener to handle discovered devices
             def cast_listener(uuid, service):
                 """Handle discovered cast device."""
-                if uuid in browser.devices:
+                if browser is not None and uuid in browser.devices:
                     device = browser.devices[uuid]
                     if device.host == self._speaker_ip:
                         _LOGGER.debug(
@@ -928,7 +973,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
 
             # Look for a Chromecast device on the same IP as our Bose speaker
             chromecast_found = False
-            for uuid, device in browser.devices.items():
+            for device in list(browser.devices.values()):
                 if device.host == self._speaker_ip:
                     # Create chromecast instance
                     self._chromecast_device = await self.hass.async_add_executor_job(
@@ -944,7 +989,9 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
                     break
 
             if self._chromecast_device:
-                await self.hass.async_add_executor_job(self._chromecast_device.wait)
+                await self.hass.async_add_executor_job(
+                    self._chromecast_device.wait, 10
+                )
                 _LOGGER.debug("Chromecast device connected successfully")
             elif not chromecast_found:
                 _LOGGER.debug(
@@ -960,6 +1007,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
                     await self.hass.async_add_executor_job(
                         discovery.stop_discovery, browser
                     )
+                    browser = None
                     await self._async_setup_chromecast(True)
                     return
 
@@ -975,11 +1023,16 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
                         "No Chromecast device found for Bose speaker after enabling Chromecast"
                     )
 
-            # Stop discovery
-            await self.hass.async_add_executor_job(discovery.stop_discovery, browser)
-
         except (ConnectionError, TimeoutError, OSError, AttributeError) as err:
             _LOGGER.error("Error setting up Chromecast: %s", err)
+        finally:
+            if browser is not None:
+                try:
+                    await self.hass.async_add_executor_job(
+                        discovery.stop_discovery, browser
+                    )
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("Could not stop Chromecast discovery browser cleanly")
 
     def _get_content_type(self, media_type: MediaType | str, media_url: str) -> str:
         """Determine the appropriate content type for Chromecast."""

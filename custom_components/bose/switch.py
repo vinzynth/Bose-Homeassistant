@@ -80,24 +80,26 @@ class BoseAccessorySwitch(BoseBaseEntity, SwitchEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the speaker feature."""
         await self.speaker.put_accessories(**{f"{self._attribute}_enabled": True})
-        self.async_write_ha_state()
+        self._attr_is_on = True
+        self._safe_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the speaker feature."""
         await self.speaker.put_accessories(**{f"{self._attribute}_enabled": False})
-        self.async_write_ha_state()
+        self._attr_is_on = False
+        self._safe_write_ha_state()
 
     def _parse_message(self, data):
         """Parse the message from the speaker."""
-        if data.get("header", {}).get("resource") == "/accessories":
-            self._parse_accessories(Accessories(data.get("body")))
+        if (data.get("header") or {}).get("resource") == "/accessories":
+            self._parse_accessories(Accessories(data.get("body") or {}))
 
     def _parse_accessories(self, data: Accessories):
         """Parse the accessories data."""
-        enabled = data.get("enabled", {}) if data else {}
+        enabled = data.get("enabled") or {} if data else {}
         self._attr_is_on = enabled.get(self._attribute, False) if enabled else False
         self._attr_available = True
-        self.async_write_ha_state()
+        self._safe_write_ha_state()
 
     async def async_update(self) -> None:
         """Update the switch state."""
@@ -109,7 +111,7 @@ class BoseAccessorySwitch(BoseBaseEntity, SwitchEntity):
             )
             if self._attr_available:
                 self._attr_available = False
-                self.async_write_ha_state()
+                self._safe_write_ha_state()
             return
         self._parse_accessories(accessories)
 
@@ -171,21 +173,23 @@ class BoseStandbySettingSwitch(BoseBaseEntity, SwitchEntity):
 
     def _parse_message(self, data):
         """Parse the message from the speaker."""
-        if data.get("header", {}).get("resource") == "/system/power/timeouts":
-            result: SystemTimeout = data.get("body")
+        if (data.get("header") or {}).get("resource") == "/system/power/timeouts":
+            result: SystemTimeout = data.get("body") or {}
             self._attr_is_on = result.get("noAudio", False)
             self._attr_available = True
-            self.async_write_ha_state()
+            self._safe_write_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the speaker feature."""
         await self.speaker.set_system_timeout(True, False)
-        self.async_write_ha_state()
+        self._attr_is_on = True
+        self._safe_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the speaker feature."""
         await self.speaker.set_system_timeout(False, False)
-        self.async_write_ha_state()
+        self._attr_is_on = False
+        self._safe_write_ha_state()
 
     async def async_update(self) -> None:
         """Update the switch state."""
@@ -197,8 +201,8 @@ class BoseStandbySettingSwitch(BoseBaseEntity, SwitchEntity):
             )
             if self._attr_available:
                 self._attr_available = False
-                self.async_write_ha_state()
+                self._safe_write_ha_state()
             return
-        self._attr_is_on = timeouts.get("noAudio", False)
+        self._attr_is_on = (timeouts or {}).get("noAudio", False)
         self._attr_available = True
-        self.async_write_ha_state()
+        self._safe_write_ha_state()
