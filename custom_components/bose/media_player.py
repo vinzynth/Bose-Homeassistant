@@ -1080,18 +1080,76 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             ),
         )
 
+    def _resolve_group_master_speaker(self) -> BoseSpeaker:
+        """Return the speaker that owns the current active group, if known."""
+        master_id = (
+            self._attr_group_members[0] if self._attr_group_members else None
+        )
+        if master_id is not None and master_id != self.entity_id:
+            registry = er.async_get(self.hass)
+            master_entry = registry.async_get(master_id)
+            if (
+                master_entry is not None
+                and master_entry.config_entry_id in self.hass.data.get(DOMAIN, {})
+            ):
+                _LOGGER.warning(
+                    "Speakers can only join the master of the group, which is %s",
+                    master_id,
+                )
+                _LOGGER.warning("Running action on master speaker")
+                return self.hass.data[DOMAIN][master_entry.config_entry_id]["speaker"]
+        return self.speaker
+
     async def _set_active_group_idempotent(self, guids: list[Any]) -> None:
-        """Create an active group, tolerating an already-matching group."""
+        """Create an active group, handling existing-group Bose Error #17 cleanly.
+
+        When Home Assistant's local _active_group_id is None (for example after a
+        reload or missed push) while the speaker already has a group active,
+        Bose returns HTTP 500:
+          "Bose Error #17 - IsCreateForExistingGroup: Attempted re-creation of
+           an existing active group!"
+
+        Refresh the speaker's live active groups directly, update local state,
+        and converge membership on the existing group instead of failing.
+        """
         try:
-            await self.speaker.set_active_group(guids)
+            result = await self.speaker.set_active_group(guids)
+            if isinstance(result, dict):
+                if "activeGroups" in result:
+                    self._parse_grouping(result)
+                elif result.get("activeGroupId"):
+                    self._parse_grouping({"activeGroups": [result]})
+            return
         except BoseRequestException as err:
-            if "No changes to active group" in str(err):
+            err_str = str(err)
+            if "No changes to active group" in err_str:
                 _LOGGER.debug(
                     "Bose group already matches the requested members, "
                     "treating set_active_group as a no-op: %s",
                     err,
                 )
                 return
+            if "IsCreateForExistingGroup" in err_str or "Error #17" in err_str:
+                _LOGGER.debug(
+                    "Bose reports an active group already exists during create (%s); "
+                    "refreshing live groups and converging membership",
+                    err,
+                )
+                try:
+                    active_groups = await self.speaker.get_active_groups()
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug(
+                        "Could not refresh active groups after IsCreateForExistingGroup",
+                        exc_info=True,
+                    )
+                    raise err from None
+                self._parse_grouping({"activeGroups": active_groups})
+                if self._active_group_id is not None:
+                    target = self._resolve_group_master_speaker()
+                    await self._add_to_active_group_idempotent(
+                        target, self._active_group_id, guids
+                    )
+                    return
             raise
 
     async def _add_to_active_group_idempotent(

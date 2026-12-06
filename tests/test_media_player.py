@@ -131,6 +131,10 @@ def _make_grouping_player(monkeypatch, *, entity_id="media_player.soundbar"):
             if self.remove_error:
                 raise self.remove_error
 
+        async def get_active_groups(self):
+            self.calls.append(("get_active_groups",))
+            return list(getattr(self, "active_groups", []))
+
     soundbar_speaker = GroupingSpeaker()
     portable_speaker = GroupingSpeaker()
 
@@ -301,3 +305,54 @@ def test_parse_grouping_ignores_unregistered_guids():
 
     assert player._attr_group_members == ["media_player.soundbar"]  # noqa: SLF001
     assert player._active_group_id == "grp-1"  # noqa: SLF001
+
+
+async def test_join_recovers_from_is_create_for_existing_group(monkeypatch):
+    """Error #17 IsCreateForExistingGroup refreshes live groups and converges cleanly."""
+    from bose.const import DOMAIN
+    from pybose.BoseSpeaker import BoseRequestException
+
+    player, sb, _ = _make_grouping_player(monkeypatch)
+    player.hass.data[DOMAIN]["media_entities"] = {
+        "guid-sb": SimpleNamespace(entity_id="media_player.soundbar"),
+        "guid-pt": SimpleNamespace(entity_id="media_player.portable"),
+    }
+    sb.set_error = BoseRequestException(
+        "POST",
+        "/grouping/activeGroups",
+        {},
+        500,
+        17,
+        "IsCreateForExistingGroup: Attempted re-creation of an existing active group!",
+    )
+    sb.active_groups = [
+        {
+            "activeGroupId": "existing-grp",
+            "groupMasterId": "guid-sb",
+            "products": [
+                {"productId": "guid-sb"},
+                {"productId": "guid-pt"},
+            ],
+        }
+    ]
+    sb.add_error = BoseRequestException(
+        "PUT",
+        "/grouping/activeGroups",
+        {},
+        500,
+        17,
+        "No changes to active group. No products added/removed, no role changes",
+    )
+
+    await player.async_join_players(["media_player.portable"])
+
+    assert sb.calls == [
+        ("set", ["guid-pt"]),
+        ("get_active_groups",),
+        ("add", "existing-grp", ["guid-pt"]),
+    ]
+    assert player._active_group_id == "existing-grp"  # noqa: SLF001
+    assert player._attr_group_members == [  # noqa: SLF001
+        "media_player.soundbar",
+        "media_player.portable",
+    ]
