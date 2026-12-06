@@ -15,7 +15,7 @@
     "pychromecast>=13.0.0"
   ],
   "ssdp": [],
-  "version": "1.4.1+chrl.2",
+  "version": "1.4.1+chrl.3",
   "zeroconf": [
     "_bose-passport._tcp.local."
   ]

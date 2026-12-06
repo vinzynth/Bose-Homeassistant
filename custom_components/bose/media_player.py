@@ -103,7 +103,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
         self._active_group_id = None
         self._attr_translation_key = "media_player"
         self._cf_unique_id = (
-            config_entry.data.get("name") or system_info.get("name") or "media_player"
+            system_info.get("name") or config_entry.data.get("name") or "media_player"
         )
         self._guid = config_entry.data.get("guid") or system_info.get("guid")
         self._available_sources: dict[str, dict] = {

@@ -264,3 +264,37 @@ def test_select_handles_null_properties():
 
     assert entity.current_option == "normal"
     assert entity.options == []
+
+
+def test_media_player_unique_id_prefers_system_info_name():
+    """Renamed speakers must keep their existing system_info-based unique_id."""
+    hass = FakeHass()
+    hass.data = {DOMAIN: {}}
+    hass.async_create_task = lambda coro: coro.close()
+    speaker = FakeSpeaker()
+    speaker.get_device_id = lambda: "guid-portable"
+    coordinator = FakeCoordinator(speaker)
+
+    entry = SimpleNamespace(
+        entry_id="e-portable",
+        data={"name": "Portable Smart Speaker", "guid": "guid-portable", "ip": "10.0.0.9"},
+        options={},
+    )
+
+    renamed = BoseMediaPlayer(
+        speaker,
+        {"name": "Bose Portable", "guid": "guid-portable"},
+        hass,
+        coordinator,
+        entry,
+    )
+    assert renamed.unique_id == "guid-portable_bose_portable"
+
+    missing_name = BoseMediaPlayer(
+        speaker,
+        {"name": "", "guid": "guid-portable"},
+        hass,
+        coordinator,
+        entry,
+    )
+    assert missing_name.unique_id == "guid-portable_portable_smart_speaker"
