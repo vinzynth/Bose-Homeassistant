@@ -158,6 +158,12 @@ class BoseAudioSlider(BoseBaseEntity, NumberEntity):
 
     async def async_update(self) -> None:
         """Fetch the current value of the setting."""
+        if not self._is_speaker_connected():
+            if self._attr_available:
+                self._attr_available = False
+                self._write_state()
+            return
+
         try:
             audio = Audio(await self.coordinator.get_audio_setting(self._option))
         except Exception:  # noqa: BLE001
@@ -169,7 +175,8 @@ class BoseAudioSlider(BoseBaseEntity, NumberEntity):
             audio = await read_setting(self.speaker, self._option)
 
         if audio is None:
-            _LOGGER.warning(
+            log_fn = _LOGGER.warning if self._is_speaker_connected() else _LOGGER.debug
+            log_fn(
                 "Cannot read audio setting %s from %s",
                 self._option,
                 self.config_entry.data.get("ip"),

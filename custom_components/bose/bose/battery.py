@@ -55,6 +55,7 @@ class BoseBatteryBase:
         if (data.get("header") or {}).get("resource") == "/system/battery":
             body = data.get("body")
             if body is not None:
+                self._attr_available = True
                 self.update_from_battery_status(Battery(body))
                 if getattr(self, "hass", None) and getattr(self, "entity_id", None):
                     self.async_write_ha_state()
@@ -76,11 +77,24 @@ class BoseBatteryBase:
         """
         if not getattr(self, "hass", None):
             return
+        is_connected = getattr(self.speaker, "is_connected", None)
+        if callable(is_connected) and not is_connected():
+            self._attr_available = False
+            return
         try:
             battery_data = await self.coordinator.get_battery_status()
             battery_status = Battery(battery_data)
+            self._attr_available = True
             self.update_from_battery_status(battery_status)
-        except Exception:  # noqa: BLE001
+        except Exception as err:  # noqa: BLE001
+            if callable(is_connected) and not is_connected():
+                self._attr_available = False
+                _LOGGER.debug(
+                    "Skipping battery update for offline speaker %s: %s",
+                    self.config_entry.data["ip"],
+                    err,
+                )
+                return
             _LOGGER.exception(
                 "Error updating battery status for %s", self.config_entry.data["ip"]
             )

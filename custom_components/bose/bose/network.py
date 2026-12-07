@@ -38,6 +38,7 @@ class BoseNetworkBase:
         if (data.get("header") or {}).get("resource") == "/network/status":
             body = data.get("body")
             if body is not None:
+                self._attr_available = True
                 self.update_from_network_status(NetworkStatus(body))
                 if (
                     getattr(self, "hass", None)
@@ -54,11 +55,24 @@ class BoseNetworkBase:
 
     async def async_update(self) -> None:
         """Fetch the latest network status."""
+        is_connected = getattr(self.speaker, "is_connected", None)
+        if callable(is_connected) and not is_connected():
+            self._attr_available = False
+            return
         try:
             network_data = await self.coordinator.get_network_status()
             network_status = NetworkStatus(network_data)
+            self._attr_available = True
             self.update_from_network_status(network_status)
-        except Exception:  # noqa: BLE001
+        except Exception as err:  # noqa: BLE001
+            if callable(is_connected) and not is_connected():
+                self._attr_available = False
+                _LOGGER.debug(
+                    "Skipping network update for offline speaker %s: %s",
+                    self.config_entry.data["ip"],
+                    err,
+                )
+                return
             _LOGGER.exception(
                 "Error updating network status for %s", self.config_entry.data["ip"]
             )

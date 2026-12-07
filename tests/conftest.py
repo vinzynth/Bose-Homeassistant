@@ -48,6 +48,11 @@ class FakeSpeaker:
         self.requests: list[dict[str, Any]] = []
         self.settings: dict[str, int] = {}
         self.hangs = False
+        self.connected = True
+
+    def is_connected(self) -> bool:
+        """Return whether the fake speaker websocket is connected."""
+        return self.connected
 
     def get_device_id(self) -> str:
         """Return a stable device id."""

@@ -294,6 +294,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
 
     def _parse_message(self, data):
         """Parse the message from the speaker."""
+        self._attr_available = True
 
         resource = (data.get("header") or {}).get("resource")
         body = data.get("body") or {}
@@ -597,91 +598,109 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
 
     async def async_update(self) -> None:
         """Fetch new state data from the speaker."""
-        data_dict = await self.coordinator.get_now_playing()
-        data = ContentNowPlaying(data_dict)
-        self._parse_now_playing(data)
+        if not self._is_speaker_connected():
+            if self._attr_available:
+                self._attr_available = False
+                self._safe_write_ha_state()
+            return
 
-        volume_dict = await self.coordinator.get_audio_volume()
-        volume_data = AudioVolume(volume_dict)
-        self._parse_audio_volume(volume_data)
+        try:
+            data_dict = await self.coordinator.get_now_playing()
+            data = ContentNowPlaying(data_dict)
+            self._parse_now_playing(data)
 
-        await self._refresh_audio_format()
+            volume_dict = await self.coordinator.get_audio_volume()
+            volume_data = AudioVolume(volume_dict)
+            self._parse_audio_volume(volume_data)
 
-        # Refresh Bluetooth information. Speakers support these independently,
-        # and one that is missing must not skip the others or the sources (#129).
-        if (
-            data := await self._async_read_bluetooth(
-                "/bluetooth/sink/status", self.coordinator.get_bluetooth_sink_status
-            )
-        ) is not None:
-            self._parse_bluetooth_sink_status(BluetoothSinkStatus(data))
-        if (
-            data := await self._async_read_bluetooth(
-                "/bluetooth/sink/list", self.coordinator.get_bluetooth_sink_list
-            )
-        ) is not None:
-            self._parse_bluetooth_sink_list(BluetoothSinkList(data))
-        if (
-            data := await self._async_read_bluetooth(
-                "/bluetooth/source/status",
-                self.coordinator.get_bluetooth_source_status,
-            )
-        ) is not None:
-            self._parse_bluetooth_source_status(BluetoothSourceStatus(data))
+            await self._refresh_audio_format()
 
-        # Refresh available sources (build human readable list)
-        sources = await self.coordinator.get_sources()
-        for source in sources.get("sources", []):
-            is_available = source.get("status") in ("AVAILABLE", "NOT_CONFIGURED")
-            is_tv_source = (
-                source.get("sourceName") == "PRODUCT"
-                and source.get("sourceAccountName") == "TV"
-            )
+            # Refresh Bluetooth information. Speakers support these independently,
+            # and one that is missing must not skip the others or the sources (#129).
             if (
-                (is_available or is_tv_source)
-                and source.get("sourceAccountName")
-                and source.get("sourceName")
-            ):
-                if source.get("sourceName", None) in (
-                    "AMAZON",
-                    "SPOTIFY",
-                    "DEEZER",
-                ) and source.get("sourceAccountName", None) not in (
-                    "AlexaUserName",
-                    "SpotifyConnectUserName",
-                    "DeezerUserName",
+                data := await self._async_read_bluetooth(
+                    "/bluetooth/sink/status", self.coordinator.get_bluetooth_sink_status
+                )
+            ) is not None:
+                self._parse_bluetooth_sink_status(BluetoothSinkStatus(data))
+            if (
+                data := await self._async_read_bluetooth(
+                    "/bluetooth/sink/list", self.coordinator.get_bluetooth_sink_list
+                )
+            ) is not None:
+                self._parse_bluetooth_sink_list(BluetoothSinkList(data))
+            if (
+                data := await self._async_read_bluetooth(
+                    "/bluetooth/source/status",
+                    self.coordinator.get_bluetooth_source_status,
+                )
+            ) is not None:
+                self._parse_bluetooth_source_status(BluetoothSourceStatus(data))
+
+            # Refresh available sources (build human readable list)
+            sources = await self.coordinator.get_sources()
+            for source in sources.get("sources", []):
+                is_available = source.get("status") in ("AVAILABLE", "NOT_CONFIGURED")
+                is_tv_source = (
+                    source.get("sourceName") == "PRODUCT"
+                    and source.get("sourceAccountName") == "TV"
+                )
+                if (
+                    (is_available or is_tv_source)
+                    and source.get("sourceAccountName")
+                    and source.get("sourceName")
                 ):
-                    display = f"{source.get('sourceName', None).capitalize()}: {source.get('sourceAccountName', None)}"
-                    self._available_sources[display] = {
-                        "source": source.get("sourceName", None),
-                        "sourceAccount": source.get("sourceAccountName", None),
-                        "accountId": source.get("accountId", None),
-                    }
-
-                for key, value in self._available_sources.items():
-                    if (
-                        source.get("sourceName", None) == value["source"]
-                        and source.get("sourceAccountName", None)
-                        == value["sourceAccount"]
+                    if source.get("sourceName", None) in (
+                        "AMAZON",
+                        "SPOTIFY",
+                        "DEEZER",
+                    ) and source.get("sourceAccountName", None) not in (
+                        "AlexaUserName",
+                        "SpotifyConnectUserName",
+                        "DeezerUserName",
                     ):
-                        if key not in self._attr_source_list:
-                            self._attr_source_list.append(key)
-            elif (
-                source.get("sourceName") == "AUX"
-                and source.get("sourceAccountName") == "AUX"
-            ):
-                if "AUX" not in self._attr_source_list:
-                    self._attr_source_list.append("AUX")
+                        display = f"{source.get('sourceName', None).capitalize()}: {source.get('sourceAccountName', None)}"
+                        self._available_sources[display] = {
+                            "source": source.get("sourceName", None),
+                            "sourceAccount": source.get("sourceAccountName", None),
+                            "accountId": source.get("accountId", None),
+                        }
 
-        active_groups = await self.coordinator.get_active_groups()
-        self._parse_grouping({"activeGroups": active_groups})
+                    for key, value in self._available_sources.items():
+                        if (
+                            source.get("sourceName", None) == value["source"]
+                            and source.get("sourceAccountName", None)
+                            == value["sourceAccount"]
+                        ):
+                            if key not in self._attr_source_list:
+                                self._attr_source_list.append(key)
+                elif (
+                    source.get("sourceName") == "AUX"
+                    and source.get("sourceAccountName") == "AUX"
+                ):
+                    if "AUX" not in self._attr_source_list:
+                        self._attr_source_list.append("AUX")
 
-        if self._has_linked_media_player():
-            linked_entity_id = self._linked_media_players.get(self._attr_source)
-            if linked_entity_id:
-                self._update_from_linked_media_player(linked_entity_id)
+            active_groups = await self.coordinator.get_active_groups()
+            self._parse_grouping({"activeGroups": active_groups})
 
-        self._safe_write_ha_state()
+            if self._has_linked_media_player():
+                linked_entity_id = self._linked_media_players.get(self._attr_source)
+                if linked_entity_id:
+                    self._update_from_linked_media_player(linked_entity_id)
+
+            self._attr_available = True
+            self._safe_write_ha_state()
+        except Exception:  # noqa: BLE001
+            if not self._is_speaker_connected():
+                _LOGGER.debug(
+                    "Speaker %s disconnected during update, marking unavailable",
+                    self.entity_id,
+                )
+                self._attr_available = False
+                self._safe_write_ha_state()
+                return
+            raise
 
     async def async_select_source(self, source: str) -> None:
         """Select an input source on the speaker."""
@@ -1230,6 +1249,12 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             for entity in entities
             if entity is not None and entity.config_entry_id in domain_data
             if (
+                (peer_speaker := domain_data[entity.config_entry_id].get("speaker"))
+                is None
+                or not callable(getattr(peer_speaker, "is_connected", None))
+                or peer_speaker.is_connected()
+            )
+            if (
                 guid := domain_data[entity.config_entry_id]
                 .get("system_info", {})
                 .get("guid")
@@ -1237,6 +1262,14 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             )
             is not None
         ]
+
+        if not guids:
+            _LOGGER.debug(
+                "Skipping join for %s: no available target members in %s",
+                self.entity_id,
+                group_members,
+            )
+            return
 
         if self._active_group_id is not None:
             master_id = (

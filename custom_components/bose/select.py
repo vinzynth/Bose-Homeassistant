@@ -140,6 +140,11 @@ class BoseBaseSelect(BoseBaseEntity, SelectEntity):
 
     async def async_update(self) -> None:
         """Fetch the current audio mode."""
+        if not self._is_speaker_connected():
+            if self._attr_available:
+                self._attr_available = False
+                self._safe_write_ha_state()
+            return
         try:
             data = await getattr(self.speaker, self._get_method)()
         except Exception:  # noqa: BLE001

@@ -1,6 +1,7 @@
 """The Bose component."""
 
 import asyncio
+from contextvars import ContextVar
 import json
 
 from pybose.BoseAuth import BoseAuth, BoseAuthRejectedError
@@ -33,6 +34,7 @@ from .const import (
 from .coordinator import BoseCoordinator
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+_QUIET_CONNECT: ContextVar[bool] = ContextVar("_QUIET_CONNECT", default=False)
 
 
 @callback
@@ -371,10 +373,14 @@ async def reconnection_monitor(
 ):
     """Monitor speaker connection and attempt reconnection via mDNS if offline."""
     CHECK_INTERVAL = 30
+    MAX_OFFLINE_INTERVAL = 180
     RECONNECT_DELAY = 10
 
+    interval = CHECK_INTERVAL
+    offline_logged = False
+
     while True:
-        await asyncio.sleep(CHECK_INTERVAL)
+        await asyncio.sleep(interval)
 
         if not hass.config_entries.async_get_entry(config_entry.entry_id):
             _LOGGER.debug("Config entry removed, stopping reconnection monitor")
@@ -385,87 +391,107 @@ async def reconnection_monitor(
             _LOGGER.debug("Speaker object not found, stopping reconnection monitor")
             break
 
-        if not speaker.is_connected():
+        if speaker.is_connected():
+            if offline_logged:
+                _LOGGER.info(
+                    "Speaker %s connection restored",
+                    config_entry.data.get("guid"),
+                )
+                offline_logged = False
+            interval = CHECK_INTERVAL
+            continue
+
+        if not offline_logged:
             _LOGGER.warning(
                 "Speaker %s is disconnected, attempting reconnection via mDNS discovery",
                 config_entry.data.get("guid"),
             )
-
+            offline_logged = True
             await asyncio.sleep(RECONNECT_DELAY)
+        else:
+            _LOGGER.debug(
+                "Speaker %s still disconnected, retrying reconnection",
+                config_entry.data.get("guid"),
+            )
 
-            try:
-                discovered = await config_flow.Discover_Bose_Devices(hass)
-                # mDNS does not always cross between the speaker's network and
-                # Home Assistant's (VLANs), so also try the address we have (#125).
-                if not any(d["guid"] == config_entry.data["guid"] for d in discovered):
-                    discovered.append(
-                        {
-                            "ip": config_entry.data["ip"],
-                            "guid": config_entry.data["guid"],
-                        }
-                    )
-                found = False
+        try:
+            discovered = await config_flow.Discover_Bose_Devices(hass)
+            # mDNS does not always cross between the speaker's network and
+            # Home Assistant's (VLANs), so also try the address we have (#125).
+            if not any(d["guid"] == config_entry.data["guid"] for d in discovered):
+                discovered.append(
+                    {
+                        "ip": config_entry.data["ip"],
+                        "guid": config_entry.data["guid"],
+                    }
+                )
 
-                for device in discovered:
-                    if device["guid"] == config_entry.data["guid"]:
-                        current_ip = config_entry.data.get("ip")
-                        new_ip = device["ip"]
+            for device in discovered:
+                if device["guid"] == config_entry.data["guid"]:
+                    current_ip = config_entry.data.get("ip")
+                    new_ip = device["ip"]
 
-                        if current_ip != new_ip:
-                            _LOGGER.info(
-                                "Device %s found with new IP %s (was %s), updating configuration",
-                                config_entry.data["guid"],
-                                new_ip,
-                                current_ip,
-                            )
-                            hass.config_entries.async_update_entry(
-                                config_entry,
-                                data={**config_entry.data, "ip": new_ip},
-                            )
-                        else:
-                            _LOGGER.info(
-                                "Device %s found at same IP %s, attempting reconnection",
-                                config_entry.data["guid"],
-                                current_ip,
-                            )
+                    if current_ip != new_ip:
+                        _LOGGER.info(
+                            "Device %s found with new IP %s (was %s), updating configuration",
+                            config_entry.data["guid"],
+                            new_ip,
+                            current_ip,
+                        )
+                        hass.config_entries.async_update_entry(
+                            config_entry,
+                            data={**config_entry.data, "ip": new_ip},
+                        )
+                    else:
+                        _LOGGER.debug(
+                            "Device %s found at same IP %s, attempting reconnection",
+                            config_entry.data["guid"],
+                            current_ip,
+                        )
 
+                    token = _QUIET_CONNECT.set(True)
+                    try:
                         new_speaker = await connect_to_bose(
                             hass,
                             hass.config_entries.async_get_entry(config_entry.entry_id)
                             or config_entry,
                             auth,
                         )
+                    finally:
+                        _QUIET_CONNECT.reset(token)
 
-                        if new_speaker:
-                            try:
-                                await new_speaker.disconnect()
-                            except Exception:  # noqa: BLE001
-                                pass
+                    if new_speaker:
+                        try:
+                            await new_speaker.disconnect()
+                        except Exception:  # noqa: BLE001
+                            pass
 
-                            _LOGGER.info(
-                                "Device %s is back online at %s; reloading entry so all entities rebind cleanly",
-                                config_entry.data["guid"],
-                                device["ip"],
-                            )
-                            # Reloading the config entry cleanly detaches all
-                            # old entities/receivers/Chromecast connections and
-                            # binds every platform to a fresh BoseSpeaker.
-                            hass.config_entries.async_schedule_reload(
-                                config_entry.entry_id
-                            )
-                            return
+                        _LOGGER.info(
+                            "Device %s is back online at %s; reloading entry so all entities rebind cleanly",
+                            config_entry.data["guid"],
+                            device["ip"],
+                        )
+                        # Reloading the config entry cleanly detaches all
+                        # old entities/receivers/Chromecast connections and
+                        # binds every platform to a fresh BoseSpeaker.
+                        hass.config_entries.async_schedule_reload(
+                            config_entry.entry_id
+                        )
+                        return
 
-                if not found:
-                    _LOGGER.warning(
-                        "Device %s not found via mDNS discovery, will retry",
-                        config_entry.data["guid"],
-                    )
+            interval = min(interval * 2, MAX_OFFLINE_INTERVAL)
+            _LOGGER.debug(
+                "Device %s still unreachable, will retry in %ss",
+                config_entry.data["guid"],
+                interval,
+            )
 
-            except Exception:  # noqa: BLE001
-                _LOGGER.exception(
-                    "Error during reconnection attempt for %s",
-                    config_entry.data["guid"],
-                )
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception(
+                "Error during reconnection attempt for %s",
+                config_entry.data["guid"],
+            )
+            interval = min(interval * 2, MAX_OFFLINE_INTERVAL)
 
 
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
@@ -681,7 +707,8 @@ async def connect_to_bose(
     try:
         await speaker.connect()
     except Exception as e:  # noqa: BLE001
-        _LOGGER.error("Failed to connect to Bose speaker (IP: %s): %s", data["ip"], e)
+        log_fn = _LOGGER.debug if _QUIET_CONNECT.get() else _LOGGER.error
+        log_fn("Failed to connect to Bose speaker (IP: %s): %s", data["ip"], e)
         # connect() opens the websocket and starts its receiver before it reads
         # the capabilities, so a failure after that leaves both running (#125).
         try:

@@ -49,6 +49,17 @@ class BoseBaseEntity(Entity):
             return cast(str, entry.data["guid"])
         return cast(str, device_id)
 
+    def _is_speaker_connected(self) -> bool:
+        """Return False when the speaker WebSocket is known to be disconnected."""
+        speaker = getattr(self, "speaker", None)
+        is_connected = getattr(speaker, "is_connected", None)
+        return bool(is_connected()) if callable(is_connected) else True
+
+    @property
+    def available(self) -> bool:
+        """Return True while the entity is available and the speaker is connected."""
+        return super().available and self._is_speaker_connected()
+
     def _safe_write_ha_state(self) -> None:
         """Write state only when the entity is registered in Home Assistant."""
         if getattr(self, "hass", None) is not None and getattr(self, "entity_id", None):

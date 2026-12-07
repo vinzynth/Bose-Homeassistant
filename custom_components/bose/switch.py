@@ -103,6 +103,11 @@ class BoseAccessorySwitch(BoseBaseEntity, SwitchEntity):
 
     async def async_update(self) -> None:
         """Update the switch state."""
+        if not self._is_speaker_connected():
+            if self._attr_available:
+                self._attr_available = False
+                self._safe_write_ha_state()
+            return
         try:
             accessories = await self.speaker.get_accessories()
         except Exception:  # noqa: BLE001
@@ -193,6 +198,11 @@ class BoseStandbySettingSwitch(BoseBaseEntity, SwitchEntity):
 
     async def async_update(self) -> None:
         """Update the switch state."""
+        if not self._is_speaker_connected():
+            if self._attr_available:
+                self._attr_available = False
+                self._safe_write_ha_state()
+            return
         try:
             timeouts = await self.speaker.get_system_timeout()
         except Exception:  # noqa: BLE001

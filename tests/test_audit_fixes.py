@@ -345,3 +345,168 @@ def test_migrate_unique_id_does_not_warn_for_ignored_discovery_entry(caplog):
         bose.async_migrate_unique_id(hass, legacy)
 
     assert "is a duplicate of" not in caplog.text
+
+
+async def test_join_players_skips_when_all_targets_unloaded_or_disconnected(
+    monkeypatch,
+):
+    """Joining only offline or unloaded speakers must be a no-op (no empty activeGroups POST)."""
+    from bose import media_player
+
+    calls = []
+
+    class RecordingSpeaker:
+        def __init__(self, connected=True):
+            self._connected = connected
+
+        def is_connected(self):
+            return self._connected
+
+        async def set_active_group(self, guids):
+            calls.append(("set", list(guids)))
+
+        async def add_to_active_group(self, group_id, guids):
+            calls.append(("add", group_id, list(guids)))
+
+    sb = RecordingSpeaker(connected=True)
+    pt_offline = RecordingSpeaker(connected=False)
+
+    registry = SimpleNamespace(
+        async_get=lambda eid: {
+            "media_player.soundbar": SimpleNamespace(config_entry_id="entry-sb"),
+            "media_player.portable": SimpleNamespace(config_entry_id="entry-pt"),
+            "media_player.unloaded": SimpleNamespace(config_entry_id="entry-missing"),
+        }.get(eid)
+    )
+    monkeypatch.setattr(media_player.er, "async_get", lambda _hass: registry)
+
+    player = object.__new__(BoseMediaPlayer)
+    player.entity_id = "media_player.soundbar"
+    player.speaker = sb
+    player._active_group_id = None  # noqa: SLF001
+    player._attr_group_members = []  # noqa: SLF001
+    player.async_write_ha_state = lambda: None
+    player.hass = SimpleNamespace(
+        data={
+            DOMAIN: {
+                "entry-sb": {"speaker": sb, "system_info": {"guid": "guid-sb"}},
+                "entry-pt": {
+                    "speaker": pt_offline,
+                    "system_info": {"guid": "guid-pt"},
+                },
+            }
+        }
+    )
+
+    # Disconnected peer -> skip without calling set_active_group([])
+    await player.async_join_players(["media_player.portable"])
+    # Unloaded (setup_retry) peer -> skip without calling set_active_group([])
+    await player.async_join_players(["media_player.unloaded"])
+
+    assert calls == []
+
+
+async def test_offline_speaker_entities_mark_unavailable_without_rpc_or_log_spam(caplog):
+    """When speaker.is_connected() is False, polls skip RPCs, log zero warnings/errors, and mark unavailable."""
+    from bose.number import BoseAudioSlider
+
+    speaker = FakeSpeaker()
+    speaker.connected = False
+    rpc_calls = []
+
+    class FailingIfCalledCoordinator(FakeCoordinator):
+        async def get_battery_status(self):
+            rpc_calls.append("battery")
+            raise AssertionError("should not poll battery when disconnected")
+
+        async def get_network_status(self):
+            rpc_calls.append("network")
+            raise AssertionError("should not poll network when disconnected")
+
+        async def get_wifi_status(self):
+            rpc_calls.append("wifi")
+            raise AssertionError("should not poll wifi when disconnected")
+
+        async def get_audio_setting(self, option):
+            rpc_calls.append(f"audio:{option}")
+            raise AssertionError("should not poll audio setting when disconnected")
+
+        async def get_now_playing(self):
+            rpc_calls.append("now_playing")
+            raise AssertionError("should not poll media_player when disconnected")
+
+    coordinator = FailingIfCalledCoordinator(speaker)
+    entry = SimpleNamespace(entry_id="e1", data={"guid": "guid-1", "ip": "10.0.0.5"}, options={})
+    hass = FakeHass()
+
+    batt = BoseBatteryLevelSensor(speaker, entry, hass, coordinator)
+    net = BoseNetworkTypeSensor(speaker, entry, hass, coordinator)
+    wifi = BoseWifiSignalSensor(speaker, entry, hass, coordinator)
+    slider = BoseAudioSlider(speaker, entry, "bass", {"value": 0}, coordinator)
+
+    player = object.__new__(BoseMediaPlayer)
+    player.hass = hass
+    player.entity_id = "media_player.bose_portable_media_player"
+    player.speaker = speaker
+    player.coordinator = coordinator
+    player._attr_available = True  # noqa: SLF001
+    player.async_write_ha_state = lambda: None
+
+    with caplog.at_level("WARNING"):
+        await batt.async_update()
+        await net.async_update()
+        await wifi.async_update()
+        await slider.async_update()
+        await player.async_update()
+
+    assert rpc_calls == []
+    assert batt.available is False
+    assert net.available is False
+    assert wifi.available is False
+    assert slider.available is False
+    assert player.available is False
+    assert caplog.records == []
+
+
+async def test_reconnection_monitor_logs_disconnect_once_and_backs_off(
+    monkeypatch, caplog
+):
+    """Long offline periods log only a single warning and back off quietly."""
+    import pytest
+
+    class StopLoop(BaseException):
+        pass
+
+    entry = SimpleNamespace(entry_id="e1", data={"guid": "guid-1", "ip": "10.0.0.5"})
+    speaker = SimpleNamespace(is_connected=lambda: False)
+    hass = SimpleNamespace(
+        data={DOMAIN: {"e1": {"speaker": speaker}}},
+        config_entries=SimpleNamespace(async_get_entry=lambda _eid: entry),
+    )
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) >= 5:
+            raise StopLoop
+
+    async def no_devices(_hass):
+        return []
+
+    async def failing_connect(_hass, _entry, _auth):
+        # Verify quiet flag is active when reconnection_monitor probes
+        assert bose._QUIET_CONNECT.get() is True  # noqa: SLF001
+        return None
+
+    monkeypatch.setattr(bose.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(bose.config_flow, "Discover_Bose_Devices", no_devices)
+    monkeypatch.setattr(bose, "connect_to_bose", failing_connect)
+
+    with caplog.at_level("WARNING"), pytest.raises(StopLoop):
+        await bose.reconnection_monitor(hass, entry, None)
+
+    warnings = [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+    assert len(warnings) == 1
+    assert "is disconnected" in warnings[0].message
+    # First cycle: 30s check + 10s reconnect delay; then exponential backoff 60s, 120s, 180s
+    assert sleeps == [30, 10, 60, 120, 180]
