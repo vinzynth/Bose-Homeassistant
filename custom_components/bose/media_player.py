@@ -1248,10 +1248,10 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             guid
             for entity in entities
             if entity is not None and entity.config_entry_id in domain_data
-            if (
-                (peer_speaker := domain_data[entity.config_entry_id].get("speaker"))
-                is None
-                or not callable(getattr(peer_speaker, "is_connected", None))
+            if (peer_speaker := domain_data[entity.config_entry_id].get("speaker"))
+            is not None
+            and (
+                not callable(getattr(peer_speaker, "is_connected", None))
                 or peer_speaker.is_connected()
             )
             if (

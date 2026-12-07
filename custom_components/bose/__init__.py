@@ -95,11 +95,6 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
 
     hass.data.setdefault(DOMAIN, {})
 
-    # Store device data in a separate dict (instead of modifying config_entry.data)
-    hass.data[DOMAIN][config_entry.entry_id] = {
-        "config": config_entry.data  # Store configuration data
-    }
-
     if (
         config_entry.data.get("access_token") is not None
         and config_entry.data.get("refresh_token") is not None
@@ -139,7 +134,11 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
             f"Authentication required for {config_entry.data.get('mail')}"
         )
 
-    speaker = await connect_to_bose(hass, config_entry, auth)
+    token = _QUIET_CONNECT.set(True)
+    try:
+        speaker = await connect_to_bose(hass, config_entry, auth)
+    finally:
+        _QUIET_CONNECT.reset(token)
 
     if not speaker:
         discovered = await config_flow.Discover_Bose_Devices(hass)
@@ -168,7 +167,11 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
             _LOGGER.error("Config entry not found after updating IP, aborting setup")
             return False
         config_entry = new_entry
-        speaker = await connect_to_bose(hass, config_entry, auth)
+        token = _QUIET_CONNECT.set(True)
+        try:
+            speaker = await connect_to_bose(hass, config_entry, auth)
+        finally:
+            _QUIET_CONNECT.reset(token)
 
     if speaker is None:
         raise ConfigEntryNotReady(
@@ -233,11 +236,15 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         sw_version=system_info["softwareVersion"],
     )
 
-    # Store the speaker object separately
-    hass.data[DOMAIN][config_entry.entry_id]["speaker"] = speaker
-    hass.data[DOMAIN][config_entry.entry_id]["system_info"] = system_info
-    hass.data[DOMAIN][config_entry.entry_id]["capabilities"] = capabilities
-    hass.data[DOMAIN][config_entry.entry_id]["auth"] = auth
+    # Store connected speaker data only once setup has succeeded this far so
+    # entries in setup_retry never leave ghost dicts in hass.data[DOMAIN].
+    hass.data[DOMAIN][config_entry.entry_id] = {
+        "config": config_entry.data,
+        "speaker": speaker,
+        "system_info": system_info,
+        "capabilities": capabilities,
+        "auth": auth,
+    }
 
     coordinator = BoseCoordinator(
         hass,

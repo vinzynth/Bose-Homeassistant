@@ -375,6 +375,7 @@ async def test_join_players_skips_when_all_targets_unloaded_or_disconnected(
         async_get=lambda eid: {
             "media_player.soundbar": SimpleNamespace(config_entry_id="entry-sb"),
             "media_player.portable": SimpleNamespace(config_entry_id="entry-pt"),
+            "media_player.retrying": SimpleNamespace(config_entry_id="entry-retry"),
             "media_player.unloaded": SimpleNamespace(config_entry_id="entry-missing"),
         }.get(eid)
     )
@@ -394,16 +395,65 @@ async def test_join_players_skips_when_all_targets_unloaded_or_disconnected(
                     "speaker": pt_offline,
                     "system_info": {"guid": "guid-pt"},
                 },
+                # Partial dict with no connected speaker (e.g., setup_retry)
+                "entry-retry": {"config": {"guid": "guid-retry"}},
             }
         }
     )
 
     # Disconnected peer -> skip without calling set_active_group([])
     await player.async_join_players(["media_player.portable"])
-    # Unloaded (setup_retry) peer -> skip without calling set_active_group([])
+    # Partial setup_retry peer without speaker -> skip
+    await player.async_join_players(["media_player.retrying"])
+    # Unloaded peer -> skip without calling set_active_group([])
     await player.async_join_players(["media_player.unloaded"])
 
     assert calls == []
+
+
+async def test_failed_setup_entry_leaves_no_ghost_data_entry(monkeypatch):
+    """A setup_retry entry must not leave a half-populated dict in hass.data[DOMAIN]."""
+    import time
+    import jwt
+    import pytest
+    from homeassistant.exceptions import ConfigEntryNotReady
+
+    valid_token = jwt.encode(
+        {"exp": int(time.time()) + 3600}, "key", algorithm="HS256"
+    )
+    entry = SimpleNamespace(
+        entry_id="entry-offline",
+        title="Portable Smart Speaker",
+        unique_id="guid-pt",
+        data={
+            "mail": "u@example.com",
+            "ip": "10.0.0.9",
+            "guid": "guid-pt",
+            "access_token": valid_token,
+            "refresh_token": "r",
+            "bose_person_id": "p",
+            "azure_refresh_token": "z",
+        },
+    )
+    hass = FakeHass()
+    hass.config_entries = SimpleNamespace(
+        async_entry_for_domain_unique_id=lambda _d, _u: None,
+        async_update_entry=lambda *a, **kw: True,
+    )
+
+    async def cannot_connect(_hass, _entry, _auth):
+        return None
+
+    async def no_devices(_hass):
+        return []
+
+    monkeypatch.setattr(bose, "connect_to_bose", cannot_connect)
+    monkeypatch.setattr(bose.config_flow, "Discover_Bose_Devices", no_devices)
+
+    with pytest.raises(ConfigEntryNotReady):
+        await bose.async_setup_entry(hass, entry)
+
+    assert "entry-offline" not in hass.data.get(DOMAIN, {})
 
 
 async def test_offline_speaker_entities_mark_unavailable_without_rpc_or_log_spam(caplog):
