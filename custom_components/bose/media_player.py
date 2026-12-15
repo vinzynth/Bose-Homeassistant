@@ -45,7 +45,7 @@ from .const import (
     SIGNAL_OPTIONS_UPDATED,
 )
 from .coordinator import BoseCoordinator
-from .entity import BoseBaseEntity
+from .entity import BoseBaseEntity, is_speaker_connected
 
 AUDIO_FORMAT_RESOURCE = "/audio/format"
 
@@ -605,9 +605,26 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             return
 
         try:
+            power_read = False
+            if (
+                callable(getattr(self.speaker, "get_power_state", None))
+                and self.speaker.has_capability("/system/power/control")
+            ):
+                try:
+                    power_state = await self.speaker.get_power_state()
+                    self._is_on = (power_state or {}).get("power") == "ON"
+                    power_read = True
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug(
+                        "Failed to read power state for %s", self._speaker_ip
+                    )
+
             data_dict = await self.coordinator.get_now_playing()
             data = ContentNowPlaying(data_dict)
             self._parse_now_playing(data)
+            if power_read and not self._is_on:
+                self._attr_state = MediaPlayerState.OFF
+                self._audio_codec = None
 
             volume_dict = await self.coordinator.get_audio_volume()
             volume_data = AudioVolume(volume_dict)
@@ -1250,10 +1267,7 @@ class BoseMediaPlayer(BoseBaseEntity, MediaPlayerEntity):
             if entity is not None and entity.config_entry_id in domain_data
             if (peer_speaker := domain_data[entity.config_entry_id].get("speaker"))
             is not None
-            and (
-                not callable(getattr(peer_speaker, "is_connected", None))
-                or peer_speaker.is_connected()
-            )
+            and is_speaker_connected(peer_speaker)
             if (
                 guid := domain_data[entity.config_entry_id]
                 .get("system_info", {})

@@ -22,16 +22,19 @@ from homeassistant.exceptions import (
     ServiceValidationError,
 )
 from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from . import config_flow
 from .const import (
     _LOGGER,
     DOMAIN,
     REQUEST_TIMEOUT,
+    SIGNAL_CONNECTION_STATE_CHANGED,
     TOKEN_REFRESH_DELAY,
     TOKEN_RETRY_DELAY,
 )
 from .coordinator import BoseCoordinator
+from .entity import is_speaker_connected
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 _QUIET_CONNECT: ContextVar[bool] = ContextVar("_QUIET_CONNECT", default=False)
@@ -375,16 +378,57 @@ async def refresh_token(hass: HomeAssistant, config_entry: ConfigEntry, auth: Bo
     return False
 
 
+def _notify_connection_state(hass: HomeAssistant, entry_id: str) -> None:
+    """Push availability updates to all entities belonging to a config entry."""
+    if not hasattr(hass, "verify_event_loop_thread"):
+        return
+    async_dispatcher_send(
+        hass, SIGNAL_CONNECTION_STATE_CHANGED.format(entry_id)
+    )
+
+
+async def _async_resync_entry_state(
+    hass: HomeAssistant, config_entry: ConfigEntry
+) -> None:
+    """Clear stale cache and resync media player after an in-place WS reconnect."""
+    entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id) or {}
+    coordinator: BoseCoordinator | None = entry_data.get("coordinator")
+    if coordinator is not None and getattr(coordinator, "data", None) is not None:
+        cached = getattr(coordinator.data, "cached_messages", None)
+        if isinstance(cached, dict):
+            cached.clear()
+
+    guid = config_entry.data.get("guid")
+    media_entities = hass.data.get(DOMAIN, {}).get("media_entities") or {}
+    media_entity = media_entities.get(guid) if guid else None
+    if media_entity is not None:
+        try:
+            await media_entity.async_update()
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug(
+                "Failed to resync media player %s after WebSocket reconnect",
+                guid,
+                exc_info=True,
+            )
+
+    _notify_connection_state(hass, config_entry.entry_id)
+
+
 async def reconnection_monitor(
     hass: HomeAssistant, config_entry: ConfigEntry, auth: BoseAuth
 ):
-    """Monitor speaker connection and attempt reconnection via mDNS if offline."""
-    CHECK_INTERVAL = 30
+    """Monitor speaker connection, push availability changes, and reconnect if offline."""
+    ONLINE_CHECK_INTERVAL = 5
+    OFFLINE_CHECK_INTERVAL = 30
     MAX_OFFLINE_INTERVAL = 180
     RECONNECT_DELAY = 10
 
-    interval = CHECK_INTERVAL
+    interval = ONLINE_CHECK_INTERVAL
     offline_logged = False
+    initial_speaker = (
+        hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get("speaker")
+    )
+    last_ws = getattr(initial_speaker, "_websocket", None)
 
     while True:
         await asyncio.sleep(interval)
@@ -398,14 +442,28 @@ async def reconnection_monitor(
             _LOGGER.debug("Speaker object not found, stopping reconnection monitor")
             break
 
-        if speaker.is_connected():
-            if offline_logged:
+        if is_speaker_connected(speaker):
+            current_ws = getattr(speaker, "_websocket", None)
+            ws_replaced = (
+                current_ws is not None
+                and last_ws is not None
+                and current_ws is not last_ws
+            )
+            if current_ws is not None:
+                last_ws = current_ws
+
+            if offline_logged or ws_replaced:
                 _LOGGER.info(
-                    "Speaker %s connection restored",
+                    "Speaker %s connection restored%s; resyncing entity state",
                     config_entry.data.get("guid"),
+                    " (WebSocket replaced)"
+                    if ws_replaced and not offline_logged
+                    else "",
                 )
                 offline_logged = False
-            interval = CHECK_INTERVAL
+                await _async_resync_entry_state(hass, config_entry)
+
+            interval = ONLINE_CHECK_INTERVAL
             continue
 
         if not offline_logged:
@@ -414,7 +472,22 @@ async def reconnection_monitor(
                 config_entry.data.get("guid"),
             )
             offline_logged = True
+            _notify_connection_state(hass, config_entry.entry_id)
             await asyncio.sleep(RECONNECT_DELAY)
+            # pybose's inline auto-reconnect may have already recovered during
+            # RECONNECT_DELAY; resync in place instead of forcing a full reload.
+            if is_speaker_connected(speaker):
+                current_ws = getattr(speaker, "_websocket", None)
+                if current_ws is not None:
+                    last_ws = current_ws
+                _LOGGER.info(
+                    "Speaker %s connection restored during delay; resyncing entity state",
+                    config_entry.data.get("guid"),
+                )
+                offline_logged = False
+                await _async_resync_entry_state(hass, config_entry)
+                interval = ONLINE_CHECK_INTERVAL
+                continue
         else:
             _LOGGER.debug(
                 "Speaker %s still disconnected, retrying reconnection",
@@ -486,7 +559,11 @@ async def reconnection_monitor(
                         )
                         return
 
-            interval = min(interval * 2, MAX_OFFLINE_INTERVAL)
+            interval = (
+                OFFLINE_CHECK_INTERVAL
+                if interval < OFFLINE_CHECK_INTERVAL
+                else min(interval * 2, MAX_OFFLINE_INTERVAL)
+            )
             _LOGGER.debug(
                 "Device %s still unreachable, will retry in %ss",
                 config_entry.data["guid"],
@@ -498,7 +575,11 @@ async def reconnection_monitor(
                 "Error during reconnection attempt for %s",
                 config_entry.data["guid"],
             )
-            interval = min(interval * 2, MAX_OFFLINE_INTERVAL)
+            interval = (
+                OFFLINE_CHECK_INTERVAL
+                if interval < OFFLINE_CHECK_INTERVAL
+                else min(interval * 2, MAX_OFFLINE_INTERVAL)
+            )
 
 
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:

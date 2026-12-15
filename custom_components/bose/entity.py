@@ -1,14 +1,40 @@
 """Base entity for Bose integration."""
 
-from typing import cast
+from typing import Any, cast
 
 from propcache.api import cached_property
 from pybose.BoseSpeaker import BoseSpeaker
 
+from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import Entity
 
-from .const import DOMAIN
+from .const import DOMAIN, SIGNAL_CONNECTION_STATE_CHANGED
+
+
+def is_speaker_connected(speaker: Any) -> bool:
+    """Return False when the speaker WebSocket is known to be disconnected."""
+    if speaker is None:
+        return False
+    is_connected = getattr(speaker, "is_connected", None)
+    if callable(is_connected) and not is_connected():
+        return False
+    # If pybose's receiver task exited without clearing _connected and no
+    # reconnect is currently in flight, treat the socket as disconnected.
+    receiver_task = getattr(speaker, "_receiver_task", None)
+    connecting = getattr(speaker, "_connecting", None)
+    if (
+        receiver_task is not None
+        and callable(getattr(receiver_task, "done", None))
+        and receiver_task.done()
+        and (
+            connecting is None
+            or (callable(getattr(connecting, "done", None)) and connecting.done())
+        )
+    ):
+        return False
+    return True
 
 
 class BoseBaseEntity(Entity):
@@ -22,6 +48,18 @@ class BoseBaseEntity(Entity):
 
         self._attr_has_entity_name = True
 
+    def _get_config_entry_id(self) -> str | None:
+        """Return the owning config entry id, if attached to this entity."""
+        entry = getattr(self, "config_entry", None) or getattr(
+            self, "_config_entry", None
+        )
+        return getattr(entry, "entry_id", None)
+
+    @callback
+    def _handle_connection_state_changed(self) -> None:
+        """Push updated availability when the speaker WebSocket state changes."""
+        self._safe_write_ha_state()
+
     async def async_added_to_hass(self) -> None:
         """Receive the speaker's notifications while the entity is in Home Assistant.
 
@@ -31,11 +69,24 @@ class BoseBaseEntity(Entity):
         """
         await super().async_added_to_hass()
         handler = getattr(self, "_parse_message", None)
-        if handler is None:
-            return
-        speaker = self.speaker
-        receiver_id = speaker.attach_receiver(handler)
-        self.async_on_remove(lambda: speaker.detach_receiver(receiver_id))
+        if handler is not None:
+            speaker = self.speaker
+            receiver_id = speaker.attach_receiver(handler)
+            self.async_on_remove(lambda: speaker.detach_receiver(receiver_id))
+
+        entry_id = self._get_config_entry_id()
+        if (
+            getattr(self, "hass", None) is not None
+            and hasattr(self.hass, "data")
+            and entry_id is not None
+        ):
+            self.async_on_remove(
+                async_dispatcher_connect(
+                    self.hass,
+                    SIGNAL_CONNECTION_STATE_CHANGED.format(entry_id),
+                    self._handle_connection_state_changed,
+                )
+            )
 
     def _get_base_device_id(self) -> str:
         """Return a stable device identifier, falling back to config_entry guid."""
@@ -52,8 +103,9 @@ class BoseBaseEntity(Entity):
     def _is_speaker_connected(self) -> bool:
         """Return False when the speaker WebSocket is known to be disconnected."""
         speaker = getattr(self, "speaker", None)
-        is_connected = getattr(speaker, "is_connected", None)
-        return bool(is_connected()) if callable(is_connected) else True
+        if speaker is None:
+            return True
+        return is_speaker_connected(speaker)
 
     @property
     def available(self) -> bool:

@@ -537,7 +537,7 @@ async def test_reconnection_monitor_logs_disconnect_once_and_backs_off(
 
     async def fake_sleep(seconds):
         sleeps.append(seconds)
-        if len(sleeps) >= 5:
+        if len(sleeps) >= 6:
             raise StopLoop
 
     async def no_devices(_hass):
@@ -558,5 +558,204 @@ async def test_reconnection_monitor_logs_disconnect_once_and_backs_off(
     warnings = [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
     assert len(warnings) == 1
     assert "is disconnected" in warnings[0].message
-    # First cycle: 30s check + 10s reconnect delay; then exponential backoff 60s, 120s, 180s
-    assert sleeps == [30, 10, 60, 120, 180]
+    # Online check (5s) -> reconnect delay (10s) -> offline backoff (30s, 60s, 120s, 180s)
+    assert sleeps == [5, 10, 30, 60, 120, 180]
+
+
+async def test_disconnect_signal_pushes_unavailable_to_non_polled_entities():
+    """Non-polled entities (MediaPlayer, Button) immediately push unavailable on WS drop."""
+    from homeassistant.helpers.dispatcher import DATA_DISPATCHER
+
+    speaker = FakeSpeaker()
+    entry = SimpleNamespace(entry_id="e-port", data={"guid": "guid-port", "ip": "10.0.0.9"}, options={})
+
+    hass = FakeHass()
+    hass.verify_event_loop_thread = lambda _name: None
+
+    # Non-polled MediaPlayer
+    player = object.__new__(BoseMediaPlayer)
+    player.hass = hass
+    player.entity_id = "media_player.bose_portable_media_player"
+    player.speaker = speaker
+    player._config_entry = entry  # noqa: SLF001
+    player._attr_available = True  # noqa: SLF001
+    player._linked_media_players = {}  # noqa: SLF001
+    player._attr_source = "Chromecast built-in"  # noqa: SLF001
+    player._on_remove = []  # noqa: SLF001
+    player_writes = []
+    player.async_write_ha_state = lambda: player_writes.append(player.available)
+
+    # Non-polled Button (no _parse_message handler)
+    pair_btn = button.BoseBluetoothPairButton(speaker, entry)
+    pair_btn.hass = hass
+    pair_btn.entity_id = "button.portable_bluetooth_pairing"
+    pair_btn._on_remove = []  # noqa: SLF001
+    btn_writes = []
+    pair_btn.async_write_ha_state = lambda: btn_writes.append(pair_btn.available)
+
+    assert player.should_poll is False
+    await player.async_added_to_hass()
+    await pair_btn.async_added_to_hass()
+
+    # Simulate speaker WebSocket disconnect + monitor notification
+    speaker.connected = False
+    bose._notify_connection_state(hass, "e-port")  # noqa: SLF001
+
+    assert player_writes == [False]
+    assert btn_writes == [False]
+
+    # Removing entities unsubscribes dispatcher listeners cleanly
+    for cb in player._on_remove:  # noqa: SLF001
+        cb()
+    for cb in pair_btn._on_remove:  # noqa: SLF001
+        cb()
+    assert hass.data.get(DATA_DISPATCHER) == {}
+
+
+async def test_silent_ws_reconnect_clears_cache_and_resyncs_media_player(monkeypatch):
+    """When pybose silently replaces the WebSocket, clear cache and resync MediaPlayer."""
+    import pytest
+
+    class StopLoop(BaseException):
+        pass
+
+    ws_old = object()
+    ws_new = object()
+    speaker = FakeSpeaker()
+    speaker._websocket = ws_old  # noqa: SLF001
+    entry = SimpleNamespace(entry_id="e-sb", data={"guid": "guid-sb", "ip": "10.0.0.2"})
+
+    coordinator = SimpleNamespace(
+        data=SimpleNamespace(cached_messages={"/grouping/activeGroups": {"stale": True}})
+    )
+    resynced = []
+    reloaded = []
+    dispatched = []
+
+    class StubMediaPlayer:
+        async def async_update(self):
+            # Cache must already be cleared before async_update runs
+            assert coordinator.data.cached_messages == {}
+            resynced.append(True)
+
+    hass = SimpleNamespace(
+        data={
+            DOMAIN: {
+                "e-sb": {"speaker": speaker, "coordinator": coordinator},
+                "media_entities": {"guid-sb": StubMediaPlayer()},
+            }
+        },
+        config_entries=SimpleNamespace(
+            async_get_entry=lambda _eid: entry,
+            async_schedule_reload=lambda eid: reloaded.append(eid),
+        ),
+        verify_event_loop_thread=lambda _name: None,
+    )
+    monkeypatch.setattr(
+        bose,
+        "async_dispatcher_send",
+        lambda _hass, sig: dispatched.append(sig),
+    )
+
+    ticks = 0
+
+    async def fake_sleep(_seconds):
+        nonlocal ticks
+        ticks += 1
+        if ticks == 1:
+            # Simulate pybose silently swapping the WebSocket between monitor ticks
+            speaker._websocket = ws_new  # noqa: SLF001
+        elif ticks >= 2:
+            raise StopLoop
+
+    monkeypatch.setattr(bose.asyncio, "sleep", fake_sleep)
+
+    with pytest.raises(StopLoop):
+        await bose.reconnection_monitor(hass, entry, None)
+
+    assert resynced == [True]
+    assert reloaded == []
+    assert len(dispatched) == 1
+
+
+async def test_media_player_update_respects_power_off_and_clears_stale_group():
+    """async_update reflects OFF power state and clears stale group_members."""
+    from homeassistant.components.media_player import MediaPlayerState
+
+    speaker = FakeSpeaker(capabilities=("/system/power/control",))
+
+    async def get_power_state():
+        return {"power": "OFF"}
+
+    speaker.get_power_state = get_power_state
+
+    class ResyncCoordinator(FakeCoordinator):
+        async def get_now_playing(self):
+            return {"state": {"status": "PAUSED"}, "source": {"sourceDisplayName": "Chromecast built-in"}}
+
+        async def get_audio_volume(self):
+            return {"value": 1, "muted": False}
+
+        async def get_bluetooth_sink_status(self):
+            return {}
+
+        async def get_bluetooth_sink_list(self):
+            return {}
+
+        async def get_bluetooth_source_status(self):
+            return {}
+
+        async def get_sources(self):
+            return {"sources": []}
+
+        async def get_active_groups(self):
+            return []
+
+    player = object.__new__(BoseMediaPlayer)
+    player.hass = FakeHass()
+    player.entity_id = "media_player.bose_soundbar_media_player"
+    player.speaker = speaker
+    player.coordinator = ResyncCoordinator(speaker)
+    player._speaker_ip = "10.0.0.2"  # noqa: SLF001
+    player._is_on = True  # noqa: SLF001
+    player._attr_available = True  # noqa: SLF001
+    player._attr_state = MediaPlayerState.PLAYING  # noqa: SLF001
+    player._attr_group_members = [  # noqa: SLF001
+        "media_player.bose_soundbar_media_player",
+        "media_player.bose_portable_media_player",
+    ]
+    player._active_group_id = "stale-group"  # noqa: SLF001
+    player._available_sources = {}  # noqa: SLF001
+    player._attr_source_list = []  # noqa: SLF001
+    player._linked_media_players = {}  # noqa: SLF001
+    player._audio_codec = "LPCM"  # noqa: SLF001
+    player.async_write_ha_state = lambda: None
+
+    await player.async_update()
+
+    assert player._attr_state == MediaPlayerState.OFF  # noqa: SLF001
+    assert player._attr_group_members == []  # noqa: SLF001
+    assert player._active_group_id is None  # noqa: SLF001
+    assert player._audio_codec is None  # noqa: SLF001
+
+
+def test_is_speaker_connected_detects_exited_receiver_task():
+    """A finished receiver task with no in-flight connect counts as disconnected."""
+    from bose.entity import is_speaker_connected
+
+    alive_task = SimpleNamespace(done=lambda: False)
+    dead_task = SimpleNamespace(done=lambda: True)
+
+    alive_speaker = SimpleNamespace(
+        is_connected=lambda: True, _receiver_task=alive_task, _connecting=None
+    )
+    dead_speaker = SimpleNamespace(
+        is_connected=lambda: True, _receiver_task=dead_task, _connecting=None
+    )
+    reconnecting_speaker = SimpleNamespace(
+        is_connected=lambda: True, _receiver_task=dead_task, _connecting=alive_task
+    )
+
+    assert is_speaker_connected(alive_speaker) is True
+    assert is_speaker_connected(dead_speaker) is False
+    assert is_speaker_connected(reconnecting_speaker) is True

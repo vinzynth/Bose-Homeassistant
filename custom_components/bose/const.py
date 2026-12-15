@@ -17,5 +17,8 @@ CONF_CHROMECAST_AUTO_ENABLE = "chromecast_auto_enable"
 # Sent with the config entry id when the options flow saved new options.
 SIGNAL_OPTIONS_UPDATED = f"{DOMAIN}_options_updated_{{}}"
 
+# Sent with the config entry id when the speaker WebSocket disconnects or reconnects.
+SIGNAL_CONNECTION_STATE_CHANGED = f"{DOMAIN}_connection_state_changed_{{}}"
+
 
 _LOGGER = logging.getLogger("bose")
